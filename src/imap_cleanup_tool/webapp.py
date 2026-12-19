@@ -462,6 +462,7 @@ def create_app():
         mode: str = "move"        # spam-flag: "delete" (move 1 + delete rest) | "move"
         folders: list[str] = Field(default_factory=list)   # spam-flag scope
         skip_done: bool = False   # spam-unsubscribe: skip already-unsubscribed ones
+        oneclick_only: bool = False   # spam-unsubscribe: send only the RFC 8058 POST
 
     class SpamAddIn(BaseModel):
         sid: str
@@ -1678,17 +1679,18 @@ def create_app():
     def unsubscribe_page(body: UnsubscribePageIn) -> dict[str, Any]:
         sess = _session(body.sid)
         from . import unsubscribe_browser
-        from .unsubscribe import prefill_coach_url, validate_email_address
+        from .unsubscribe import (prefill_coach_url, unwrap_safelinks,
+                                  validate_email_address)
         if body.auto_submit and not body.browser_control:
             raise HTTPException(400, "Enable browser control before you enable auto-submit.")
         try:
+            url = unwrap_safelinks(body.url)
             if body.browser_control:
                 job = unsubscribe_browser.open_page(
-                    sess.sid, body.url, sess.user, body.auto_submit)
+                    sess.sid, url, sess.user, body.auto_submit)
                 return job.snapshot()
             validate_email_address(sess.user)
-            unsubscribe_browser.validate_public_url(body.url, resolve=False)
-            url = body.url
+            unsubscribe_browser.validate_public_url(url, resolve=False)
             try:
                 url = prefill_coach_url(url, sess.user)
             except ValueError:
@@ -1800,6 +1802,12 @@ def create_app():
                         "one-click request confirmed (HTTP 2xx)", now)
                     continue
                 reason = "one-click request failed"
+            elif body.oneclick_only:
+                reason = "no one-click unsubscribe link"
+            if body.oneclick_only:
+                failed.append({"address": addr, "reason": reason,
+                               "url": t["http"] or ""})
+                continue
             # 2) then the mailto path (most senders identify you by the To token)
             if t["mailto"]:
                 if not smtp_ok:

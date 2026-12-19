@@ -37,6 +37,23 @@ def validate_email_address(email_address: str) -> None:
         raise ValueError("The connected account must have a valid email address.")
 
 
+def unwrap_safelinks(url: str) -> str:
+    """Return the destination of an Outlook Safe Links URL, else ``url``."""
+    for _ in range(3):
+        if not isinstance(url, str):
+            return url
+        parsed = urllib.parse.urlsplit(url.strip())
+        host = (parsed.hostname or "").lower()
+        if (parsed.scheme != "https" or parsed.path not in ("", "/")
+                or not host.endswith(".safelinks.protection.outlook.com")):
+            return url
+        urls = urllib.parse.parse_qs(parsed.query).get("url", [])
+        if len(urls) != 1 or not urls[0].strip():
+            return url
+        url = urls[0].strip()
+    return url
+
+
 def prefill_coach_url(url: str, email_address: str) -> str:
     """Open a Coach unsubscribe page with the connected email address."""
     validate_email_address(email_address)

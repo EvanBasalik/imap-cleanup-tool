@@ -1275,6 +1275,9 @@ reason + confidence) when a model was used.
 - **Select** rows (or *select all* across pages) for **bulk** actions.
 - **Remove from list** - drops them from this list only (does not touch the
   mailbox).
+- **Add domains to target list** - adds the domain of each selected sender to the
+  **Target list** in *What to match* on the Cleanup tab. It skips domains that the
+  list already has, and it selects the Target list mode.
 - **Flag senders as spam** - for each selected sender it scans the **folders
   selected in the Cleanup tab** (just like a run; the popup shows which), finds
   their mail and reports them to the server's spam filter (so **future** mail is
@@ -1375,6 +1378,14 @@ The **Unsub link** column shows the raw link from the `List-Unsubscribe` header.
 Click it to open the page in a new tab. This link skips browser control and the
 email prefill. A sender with only a `mailto:` target shows that address, and the
 link opens your mail app.
+
+For a one-click sender, the column shows a **(POST)** button, not a link. A link
+click sends a GET request, and many one-click endpoints answer a GET with an error
+page. The button asks for confirmation. Then it sends the RFC 8058 POST for that
+sender only. It never falls back to email.
+
+When you paste an Outlook Safe Links URL in the unsubscribe URL box, the app opens
+the destination URL. It does not open the `safelinks.protection.outlook.com` wrapper.
 
 If your selection includes senders you already unsubscribed (**`✓ done`**), it first
 asks whether to **re-do** them (e.g. if the first attempt didn't work) or **skip**

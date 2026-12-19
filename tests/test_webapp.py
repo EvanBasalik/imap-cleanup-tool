@@ -141,6 +141,19 @@ class WebApiTests(unittest.TestCase):
                 post.assert_called_once_with("https://x.example/one")
                 self.assertEqual(mark.call_args.args[2], method)
                 self.assertEqual(open_sender.called, not oneclick_ok)
+            with mock.patch.object(spamstore, "unsub_targets",
+                                   return_value=targets), \
+                    mock.patch.object(spamstore, "mark_unsubscribed") as mark, \
+                    mock.patch.object(unsubscribe, "http_one_click",
+                                      return_value=False), \
+                    mock.patch.object(notifications, "open_active_sender") as open_sender:
+                r = self.client.post("/api/spam-unsubscribe", json={
+                    "sid": sid, "addresses": ["both@x.com"], "oneclick_only": True})
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.json()["unsubscribed"], [])
+            self.assertEqual(r.json()["failed"][0]["reason"], "one-click request failed")
+            mark.assert_not_called()
+            open_sender.assert_not_called()
         finally:
             webapp._SESSIONS.pop(sid, None)
 
@@ -162,6 +175,14 @@ class WebApiTests(unittest.TestCase):
                 open_page.assert_called_once_with(
                     sid, "https://newsletter.example/unsubscribe",
                     "mailbox@example.com", True)
+                open_page.reset_mock()
+                response = self.client.post("/api/unsubscribe-page", json={
+                    "sid": sid, "browser_control": True, "url":
+                        "https://na01.safelinks.protection.outlook.com/?url="
+                        "https%3A%2F%2Fclick.example%2F%3Fqs%3Dabc&data=x"})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(open_page.call_args.args[1],
+                                 "https://click.example/?qs=abc")
                 response = self.client.post("/api/unsubscribe-page", json={
                     "sid": sid, "url": "https://newsletter.example/unsubscribe",
                     "auto_submit": True})

@@ -950,6 +950,7 @@ tailwind.config = { theme: { extend: {
       <button id="spamUnsub" class="px-3 py-1.5 rounded-lg border border-brand/60 bg-panel2 text-cream hover:border-brand text-sm flex items-center gap-1.5" disabled><span id="spamUnsubLabel">Unsubscribe</span>
         <span class="tip"><span class="ic">i</span><span class="bub">Uses each selected sender's <code>List-Unsubscribe</code> header. <b>Automatic</b> when it's a one-click HTTPS link (RFC 8058, tried first) or a <code>mailto:</code> (sent from your active SMTP profile). When the only option is a plain link that opens a confirmation page, it <b>can't be automated</b> - those are opened in your browser to finish by hand. It makes outbound requests; do it for <b>newsletters</b>, not actual spam (unsubscribing from real spam just confirms your address).</span></span>
       </button>
+      <button id="spamAddDomains" class="px-3 py-1.5 rounded-lg border border-line text-cream hover:border-brand text-sm" disabled title="Adds the domain of each selected sender to the Target list in What to match (Cleanup tab). Duplicates are skipped.">Add domains to target list</button>
       <button id="spamRemove" class="px-3 py-1.5 rounded-lg border border-line text-danger hover:underline text-sm" disabled>Remove from list</button>
     </div>
     <div class="overflow-x-auto">
@@ -2760,12 +2761,18 @@ function renderSpam(items){
     else if(it.unsub_url) unsubCell='<a href="'+escapeHtml(it.unsub_prefill_url||it.unsub_url)+'" target="_blank" rel="noopener noreferrer" title="'+(it.unsub_prefill_url?'Opens Coach&#39;s page with your connected email address. You still submit the form there.':'Opens this sender&#39;s unsubscribe page in a new tab. You complete the form there.')+'" class="spam-unsub-link text-brand-light text-[11px] hover:underline">'+(it.unsub_prefill_url?'email filled in':'link ↗')+'</a>';
     else if(it.list_unsubscribe) unsubCell='<span class="text-warn text-[11px] cursor-help" title="A List-Unsubscribe header was seen but no usable link is stored yet. Run a fresh AI report and it is normally captured (it then shows auto / auto ✉ / link ↗). If it persists, clear the local cache (connection card) and run the report again.">rescan</span>';
     else unsubCell='<span class="text-muted text-[11px] cursor-help" title="No List-Unsubscribe header - this sender can\'t be unsubscribed from here (only flagged/removed).">none</span>';
-    if(!it.unsub_done_at && it.unsub_url){
+    if(!it.unsub_done_at && it.unsub_url && it.unsub_kind!=='oneclick'){
       unsubCell+=' <button type="button" class="spam-open-unsub text-brand-light text-[11px] hover:underline" title="Uses browser control when enabled.">open page</button>';
     }
     let rawLink='<span class="text-muted text-[11px]">-</span>';
     const rawUrl=safeUnsubHref(it.unsub_url)||safeUnsubHref(it.unsub_mailto);
-    if(rawUrl){
+    if(it.unsub_kind==='oneclick' && safeUnsubHref(it.unsub_url)){
+      // RFC 8058 endpoints expect a POST. A plain link click sends a GET,
+      // and many senders answer a GET with an error page.
+      let host=''; try{ host=new URL(it.unsub_url).hostname; }catch(_){}
+      rawLink='<button type="button" class="spam-oneclick-post text-brand-light text-[11px] hover:underline whitespace-nowrap" title="Sends the one-click unsubscribe POST (RFC 8058) to '+escapeHtml(it.unsub_url)+'">'+escapeHtml(host||'one-click')+' (POST)</button>';
+    }
+    else if(rawUrl){
       let label=rawUrl;
       try{ const u=new URL(rawUrl); label=u.protocol==='mailto:'?('✉ '+u.pathname):u.hostname; }catch(_){}
       rawLink='<a href="'+escapeHtml(rawUrl)+'" target="_blank" rel="noopener noreferrer" title="'+escapeHtml(rawUrl)+'" class="text-brand-light text-[11px] hover:underline whitespace-nowrap">'+escapeHtml(label)+' ↗</a>';
@@ -2784,6 +2791,7 @@ function renderSpam(items){
     tr.querySelector('input').onchange=(e)=>{ const a=e.target.dataset.addr; if(e.target.checked) spamState.sel.add(a); else spamState.sel.delete(a); updateSpamSel(); };
     const pv=tr.querySelector('.spam-preview'); if(pv) pv.onclick=()=>openSubjects(it.address);
     const unsubOpen=tr.querySelector('.spam-open-unsub'); if(unsubOpen) unsubOpen.onclick=()=>openUnsubscribePage(it.unsub_url);
+    const oneClick=tr.querySelector('.spam-oneclick-post'); if(oneClick) oneClick.onclick=()=>sendOneClickPost(it);
     const unsubLink=tr.querySelector('.spam-unsub-link'); if(unsubLink) unsubLink.onclick=(e)=>{
       if($('unsubBrowserControl').checked){ e.preventDefault(); openUnsubscribePage(it.unsub_url); }
     };
@@ -2821,11 +2829,34 @@ document.querySelectorAll('#tab-spam .spam-sort').forEach(s=> s.onclick=()=>{
 function updateSpamSel(){
   const n=spamState.sel.size; $('spamFlag').disabled=!n; $('spamRemove').disabled=!n;
   if($('spamUnsub')) $('spamUnsub').disabled=!n;
+  if($('spamAddDomains')){
+    $('spamAddDomains').disabled=!n;
+    $('spamAddDomains').textContent = n? ('Add domains to target list ('+spamSelDomains().length+')') : 'Add domains to target list';
+  }
   $('spamRemove').textContent = n? ('Remove from list ('+n+')') : 'Remove from list';
   // update only the label spans so the buttons' tooltip children are preserved
   if($('spamFlagLabel')) $('spamFlagLabel').textContent = n? ('Flag senders as spam ('+n+')') : 'Flag senders as spam';
   if($('spamUnsubLabel')) $('spamUnsubLabel').textContent = n? ('Unsubscribe ('+n+')') : 'Unsubscribe';
 }
+function spamSelDomains(){
+  const out=new Set();
+  spamState.sel.forEach(a=>{ const s=String(a||'').trim().toLowerCase(); const i=s.lastIndexOf('@'); const d=i>=0?s.slice(i+1):''; if(d && /^[a-z0-9.-]+$/.test(d)) out.add(d); });
+  return [...out].sort();
+}
+if($('spamAddDomains')) $('spamAddDomains').onclick=()=>{
+  const domains=spamSelDomains();
+  if(!domains.length){ spamMsg('No domains found in the selection.','text-muted'); return; }
+  const cur=$('targets').value.replace(/\s+$/,'');
+  const have=new Set(cur.split('\n').map(s=>s.trim().toLowerCase()).filter(Boolean));
+  const fresh=domains.filter(d=>!have.has(d));
+  if(fresh.length) $('targets').value=(cur?cur+'\n':'')+fresh.join('\n');
+  try{localStorage.setItem('icw_targets',$('targets').value);}catch(_){}
+  const tgt=document.querySelector('input[name=mode][value=targets]');
+  if(tgt && !tgt.checked){ tgt.checked=true; tgt.dispatchEvent(new Event('change',{bubbles:true})); }
+  if(typeof updateJobSummary==='function') updateJobSummary();
+  const skipped=domains.length-fresh.length;
+  spamMsg('Added '+fresh.length+' domain(s) to the target list'+(skipped?(' ('+skipped+' already there)'):'')+'. See What to match on the Cleanup tab.','text-ok');
+};
 if($('spamSelectAll')) $('spamSelectAll').onchange=(e)=>{ document.querySelectorAll('#spamBody input[type=checkbox]').forEach(cb=>{ cb.checked=e.target.checked; const a=cb.dataset.addr; if(e.target.checked) spamState.sel.add(a); else spamState.sel.delete(a); }); updateSpamSel(); };
 if($('spamSelectAllAcct')) $('spamSelectAllAcct').onclick=async()=>{ try{ const r=await api('/api/spam-select-all',{sid:SID,addresses:[]}); (r.addresses||[]).forEach(a=>spamState.sel.add(a)); spamMsg('Selected all '+spamState.sel.size+' address(es) across pages.','text-muted'); loadSpam(); }catch(e){ spamMsg('Error: '+e.message,'text-danger'); } };
 if($('spamPrev')) $('spamPrev').onclick=()=>{ spamState.offset=Math.max(0, spamState.offset-spamState.limit); loadSpam(); };
@@ -2892,6 +2923,24 @@ if($('unsubBrowserControl')) $('unsubBrowserControl').onchange=()=>{
   if(!$('unsubBrowserControl').checked) $('unsubAutoSubmit').checked=false;
 };
 if($('unsubPageOpen')) $('unsubPageOpen').onclick=()=>openUnsubscribePage($('unsubPageUrl').value.trim());
+async function sendOneClickPost(it){
+  if(!SID){ spamMsg('Connect first.','text-warn'); return; }
+  let host=''; try{ host=new URL(it.unsub_url).hostname; }catch(_){}
+  const again=it.unsub_done_at?'\n\nThis sender is already marked as unsubscribed. The app sends the request again.':'';
+  if(!(await confirmDialog({title:'Send the one-click unsubscribe?',
+    message:it.address+'\n\nThe app sends a POST to '+(host||it.unsub_url)+' (RFC 8058).'+again,
+    okText:'Unsubscribe'}))) return;
+  spamMsg('Sending the one-click unsubscribe for '+it.address+'.','text-muted');
+  try{
+    const r=await api('/api/spam-unsubscribe',{sid:SID,addresses:[it.address],skip_done:false,oneclick_only:true});
+    const done=(r.unsubscribed||[]).length, failed=r.failed||[], manual=(r.manual||[]).length;
+    if(done){ spamMsg('Unsubscribed '+it.address+' with one-click POST.','text-ok'); }
+    else if(failed.length){ spamMsg('Failed for '+it.address+': '+(failed[0].reason||'unknown error')+'.','text-warn'); }
+    else if(manual){ spamMsg('The one-click POST did not work for '+it.address+'. Open its page by hand.','text-warn'); }
+    else { spamMsg('No change for '+it.address+'.','text-muted'); }
+    loadSpam();
+  }catch(e){ spamMsg('Error: '+e.message,'text-danger'); toastErr(e.message); }
+}
 if($('spamUnsub')) $('spamUnsub').onclick=async()=>{
   const addrs=[...spamState.sel]; if(!addrs.length) return;
   if(!(await confirmDialog({title:'Unsubscribe from newsletters', message:'Unsubscribe from '+addrs.length+' selected sender(s)?\n\nThe automatic ones (✉ email or one-click) are sent now via an outbound request. Any manual ones get a link ↗ to open by hand.', okText:'Unsubscribe'}))) return;

@@ -64,6 +64,88 @@ class WebApiTests(unittest.TestCase):
     def test_log_without_session_is_rejected(self):
         self.assertEqual(self.client.get("/api/log/nope").status_code, 440)
 
+    def test_spam_flag_handles_disconnected_mailbox(self):
+        from imap_cleanup_tool import webapp
+
+        conn = mock.Mock()
+        conn.list.side_effect = ConnectionResetError(
+            "[WinError 10054] An existing connection was forcibly closed")
+        sess = webapp.Session("sid-spam-reset", conn, "imap.x.com", 993, "u@x.com")
+        with mock.patch.dict(webapp._SESSIONS, {"sid-spam-reset": sess}):
+            with mock.patch.object(webapp.core, "flag_senders_as_spam") as move:
+                r = self.client.post("/api/spam-flag", json={
+                    "sid": sess.sid, "addresses": ["spam@x.com"], "mode": "move"})
+        self.assertEqual(r.status_code, 502)
+        self.assertIn("Click Connect again", r.json()["detail"])
+        move.assert_not_called()
+
+    def test_spam_flag_move_keeps_success_response(self):
+        from imap_cleanup_tool import webapp
+
+        sess = webapp.Session("sid-spam-move", mock.Mock(), "imap.x.com", 993,
+                              "u@x.com")
+        with mock.patch.dict(webapp._SESSIONS, {"sid-spam-move": sess}):
+            with mock.patch.object(webapp.core, "special_folder", return_value="Junk"):
+                with mock.patch.object(webapp.core, "flag_senders_as_spam",
+                                       return_value=(3, {"spam@x.com"})) as move:
+                    with mock.patch.object(webapp.core, "process_folder") as delete:
+                        r = self.client.post("/api/spam-flag", json={
+                            "sid": sess.sid, "addresses": ["spam@x.com"],
+                            "mode": "move"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["moved"], 3)
+        self.assertEqual(r.json()["deleted"], 0)
+        self.assertIsNone(move.call_args.kwargs["per_sender"])
+        delete.assert_not_called()
+
+    def test_browser_unsubscribe_starts_and_records_submission(self):
+        from imap_cleanup_tool import webapp, unsubscribe_browser
+
+        sess = webapp.Session("sid-browser", None, "imap.x.com", 993, "u@x.com")
+        job = unsubscribe_browser.BrowserJob(sess.user)
+        with mock.patch.dict(webapp._SESSIONS, {sess.sid: sess}):
+            with mock.patch.object(unsubscribe_browser, "open_page", return_value=job) as opened:
+                with mock.patch.object(webapp.spamstore, "mark_unsubscribed") as mark:
+                    response = self.client.post("/api/unsubscribe-page", json={
+                        "sid": sess.sid, "address": "news@x.com",
+                        "url": "https://newsletter.example/unsubscribe",
+                        "browser_control": True, "auto_submit": True})
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(response.json()["job_id"], job.id)
+                    self.assertTrue(opened.call_args.args[3])
+                    mark.assert_not_called()
+                    opened.call_args.kwargs["on_submitted"]()
+                    self.assertEqual(mark.call_args.args[:3],
+                                     (sess.user, "news@x.com", "browser"))
+
+    def test_browser_unsubscribe_works_without_live_imap_session(self):
+        from imap_cleanup_tool import webapp, unsubscribe_browser
+
+        job = unsubscribe_browser.BrowserJob("u@x.com")
+        with mock.patch.object(webapp.spamstore, "count", return_value=1):
+            with mock.patch.object(unsubscribe_browser, "open_page", return_value=job):
+                response = self.client.post("/api/unsubscribe-page", json={
+                    "account": "u@x.com", "url": "https://newsletter.example/",
+                    "browser_control": True})
+                self.assertEqual(response.status_code, 200)
+            with mock.patch.dict(unsubscribe_browser._JOBS, {job.id: job}):
+                self.assertEqual(self.client.get(
+                    f"/api/unsubscribe-page/-/{job.id}?account=u%40x.com").status_code, 200)
+                self.assertEqual(self.client.get(
+                    f"/api/unsubscribe-page/-/{job.id}?account=other%40x.com").status_code, 404)
+
+    def test_browser_unsubscribe_requires_explicit_browser_control(self):
+        from imap_cleanup_tool import webapp, unsubscribe_browser
+
+        sess = webapp.Session("sid-browser-opt", None, "imap.x.com", 993, "u@x.com")
+        with mock.patch.dict(webapp._SESSIONS, {sess.sid: sess}):
+            with mock.patch.object(unsubscribe_browser, "open_page") as opened:
+                response = self.client.post("/api/unsubscribe-page", json={
+                    "sid": sess.sid, "url": "https://newsletter.example/",
+                    "auto_submit": True})
+                self.assertEqual(response.status_code, 400)
+                opened.assert_not_called()
+
     def test_refresh_folders_without_session_is_rejected(self):
         r = self.client.post("/api/refresh-folders", json={"sid": "nope"})
         self.assertEqual(r.status_code, 440)

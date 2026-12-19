@@ -1242,6 +1242,10 @@ reason + confidence) when a model was used.
 - **Select** rows (or *select all* across pages) for **bulk** actions.
 - **Remove from list** - drops them from this list only (does not touch the
   mailbox).
+- Select senders on the Spam page.
+  Click **Add domains to target list**.
+  This adds their domains to the Target list on the Cleanup tab without duplicates.
+  This action changes no email.
 - **Flag senders as spam** - for each selected sender it scans the **folders
   selected in the Cleanup tab** (just like a run; the popup shows which), finds
   their mail and reports them to the server's spam filter (so **future** mail is
@@ -1251,10 +1255,24 @@ reason + confidence) when a model was used.
   with localized names) is the standard "report spam" training signal. It reports
   any addresses that had no mail (e.g. already deleted). You can also flag senders
   **during cleanup** (the *Flag senders as spam* option above).
+  If the mailbox server closes the connection, click **Connect** again.
 - **Add a sender manually** - type an address (with an optional 0-10 score) and
   **Add** to put it on this account's list yourself, alongside the AI-flagged ones.
 - **Unsubscribe (newsletters)** - select senders and click **Unsubscribe** to use
   their `List-Unsubscribe` header. See [how it works](#bulk-unsubscribe-from-newsletters) below.
+
+### Browser unsubscribe
+
+**Browser control (Playwright)** opens unsubscribe links in a separate browser window.
+Select **Submit the unsubscribe form automatically** to enable auto-submit for clear forms.
+Bulk **Unsubscribe** processes remaining links one at a time.
+At most three windows stay open.
+Login pages, CAPTCHA, and unclear forms need manual action.
+A submitted request does not prove removal from a mailing list.
+
+Install the optional browser extra with `pip install "imap-cleanup-tool[browser]"`.
+On Windows, Playwright uses Microsoft Edge.
+On other systems, install Chromium with `python -m playwright install chromium`.
 
 ### Load saved spam into a Target list
 

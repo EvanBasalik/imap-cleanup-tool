@@ -896,6 +896,8 @@ tailwind.config = { theme: { extend: {
       <span class="text-[11px] text-muted">manual entries can be loaded into a Target list by score</span>
     </div>
     <div class="flex items-center gap-2 flex-wrap mb-3">
+      <label class="flex items-center gap-1 text-xs text-muted"><input id="unsubBrowserControl" type="checkbox">Browser control (Playwright)</label>
+      <label class="flex items-center gap-1 text-xs text-muted"><input id="unsubAutoSubmit" type="checkbox" disabled>Submit the unsubscribe form automatically</label>
       <label class="flex items-center gap-1.5 text-xs text-muted"><input id="spamSelectAll" type="checkbox"> Select all (this page)</label>
       <button id="spamSelectAllAcct" type="button" class="text-xs text-brand-light hover:underline">select all <span id="spamTotalCount"></span></button>
       <span class="flex-1"></span>
@@ -905,8 +907,11 @@ tailwind.config = { theme: { extend: {
       <button id="spamUnsub" class="px-3 py-1.5 rounded-lg border border-brand/60 bg-panel2 text-cream hover:border-brand text-sm flex items-center gap-1.5" disabled><span id="spamUnsubLabel">Unsubscribe</span>
         <span class="tip"><span class="ic">i</span><span class="bub">Uses each selected sender's <code>List-Unsubscribe</code> header. <b>Automatic</b> when it's a <code>mailto:</code> (sent from your active SMTP profile) or a one-click HTTPS link (RFC 8058). When the only option is a plain link that opens a confirmation page, it <b>can't be automated</b> - those are opened in your browser to finish by hand. It makes outbound requests; do it for <b>newsletters</b>, not actual spam (unsubscribing from real spam just confirms your address).</span></span>
       </button>
+      <button id="spamAddDomains" type="button" class="px-3 py-1.5 rounded-lg border border-line text-cream hover:border-brand text-sm" disabled>Add domains to target list</button>
       <button id="spamRemove" class="px-3 py-1.5 rounded-lg border border-line text-danger hover:underline text-sm" disabled>Remove from list</button>
     </div>
+    <p class="text-xs text-muted mb-3">Browser control opens unsubscribe links in a separate window. Auto-submit needs its own checkbox.
+      Login pages, CAPTCHA, and unclear forms need manual action. A submitted request does not prove removal from a mailing list.</p>
     <div class="overflow-x-auto">
       <table class="w-full min-w-[680px] text-sm border-collapse">
         <thead><tr class="text-muted text-xs text-left border-b border-line">
@@ -2688,6 +2693,10 @@ function renderSpam(items){
       +'<td class="py-2 px-2 text-muted text-xs whitespace-nowrap">'+sig+'</td>'
       +'<td class="py-2 px-2"><span class="whitespace-nowrap">'+verdict+conf+'</span>'+reason+'</td>'
       +'<td class="py-2 px-2 text-center">'+unsubCell+'</td>';
+    const unsubLink=tr.querySelector('a');
+    if(unsubLink && it.unsub_url) unsubLink.onclick=(e)=>{
+      if(unsubBrowserOn()){ e.preventDefault(); openUnsubscribePage(it.unsub_url,{address:it.address}); }
+    };
     tr.querySelector('input').onchange=(e)=>{ const a=e.target.dataset.addr; if(e.target.checked) spamState.sel.add(a); else spamState.sel.delete(a); updateSpamSel(); };
     const pv=tr.querySelector('.spam-preview'); if(pv) pv.onclick=()=>openSubjects(it.address);
     body.appendChild(tr);
@@ -2719,11 +2728,40 @@ document.querySelectorAll('#tab-spam .spam-sort').forEach(s=> s.onclick=()=>{
 function updateSpamSel(){
   const n=spamState.sel.size; $('spamFlag').disabled=!n; $('spamRemove').disabled=!n;
   if($('spamUnsub')) $('spamUnsub').disabled=!n;
+  if($('spamAddDomains')){
+    const domains=spamSelDomains();
+    $('spamAddDomains').disabled=!domains.length;
+    $('spamAddDomains').textContent=domains.length?('Add domains to target list ('+domains.length+')'):'Add domains to target list';
+  }
   $('spamRemove').textContent = n? ('Remove from list ('+n+')') : 'Remove from list';
   // update only the label spans so the buttons' tooltip children are preserved
   if($('spamFlagLabel')) $('spamFlagLabel').textContent = n? ('Flag senders as spam ('+n+')') : 'Flag senders as spam';
   if($('spamUnsubLabel')) $('spamUnsubLabel').textContent = n? ('Unsubscribe ('+n+')') : 'Unsubscribe';
 }
+function spamSelDomains(){
+  const out=new Set();
+  spamState.sel.forEach(a=>{
+    const s=String(a||'').trim().toLowerCase(), i=s.lastIndexOf('@');
+    const d=i>=0?s.slice(i+1):'';
+    if(d && /^[a-z0-9.-]+$/.test(d)) out.add(d);
+  });
+  return [...out].sort();
+}
+function addDomainsToTargets(domains){
+  const cur=$('targets').value.replace(/\s+$/,'');
+  const have=new Set(cur.split('\n').map(s=>s.trim().toLowerCase()).filter(Boolean));
+  const fresh=[...new Set(domains)].filter(d=>d && !have.has(d));
+  if(fresh.length) $('targets').value=(cur?cur+'\n':'')+fresh.join('\n');
+  $('targets').dispatchEvent(new Event('input',{bubbles:true}));
+  const tgt=document.querySelector('input[name=mode][value=targets]');
+  if(tgt && !tgt.checked){ tgt.checked=true; tgt.dispatchEvent(new Event('change',{bubbles:true})); }
+  updateJobSummary();
+  return fresh;
+}
+if($('spamAddDomains')) $('spamAddDomains').onclick=()=>{
+  const fresh=addDomainsToTargets(spamSelDomains());
+  spamMsg('Added '+fresh.length+' domain(s) to the target list. Review the list on the Cleanup tab.','text-ok');
+};
 if($('spamSelectAll')) $('spamSelectAll').onchange=(e)=>{ document.querySelectorAll('#spamBody input[type=checkbox]').forEach(cb=>{ cb.checked=e.target.checked; const a=cb.dataset.addr; if(e.target.checked) spamState.sel.add(a); else spamState.sel.delete(a); }); updateSpamSel(); };
 if($('spamSelectAllAcct')) $('spamSelectAllAcct').onclick=async()=>{ try{ const r=await api('/api/spam-select-all',{sid:SID,addresses:[]}); (r.addresses||[]).forEach(a=>spamState.sel.add(a)); spamMsg('Selected all '+spamState.sel.size+' address(es) across pages.','text-muted'); loadSpam(); }catch(e){ spamMsg('Error: '+e.message,'text-danger'); } };
 if($('spamPrev')) $('spamPrev').onclick=()=>{ spamState.offset=Math.max(0, spamState.offset-spamState.limit); loadSpam(); };
@@ -2747,9 +2785,72 @@ if($('spamAddBtn')) $('spamAddBtn').onclick=async()=>{
     spamMsg('Added '+addr+' to the spam list.','text-ok'); spamState.offset=0; loadSpam(); refreshLoadSpam(); }
   catch(e){ spamMsg('Error: '+e.message,'text-danger'); }
 };
+function unsubBrowserOn(){ return $('unsubBrowserControl').checked; }
+async function openUnsubscribePage(url, opts={}){
+  const account=($('user').value||'').trim();
+  const autoSubmit=unsubBrowserOn() && $('unsubAutoSubmit').checked;
+  if(autoSubmit && !opts.confirmed && !(await confirmDialog({
+    title:'Submit the unsubscribe form?',
+    message:opts.address+'\n\nThe app submits the form only when the email field and unsubscribe button are clear.',
+    okText:'Unsubscribe'}))) return null;
+  try{
+    const job=await api('/api/unsubscribe-page',{
+      sid:SID, account, address:opts.address||'', url,
+      browser_control:unsubBrowserOn(), auto_submit:autoSubmit});
+    let state=job;
+    for(let i=0;i<60;i++){
+      const response=await fetch('/api/unsubscribe-page/'+encodeURIComponent(SID||'-')+'/'+encodeURIComponent(job.job_id)+'?account='+encodeURIComponent(account));
+      state=await response.json();
+      if(!response.ok) throw new Error(state.detail||response.statusText);
+      if(state.status!=='opening' && !(opts.waitClose && state.status==='submitted' && !state.closed)) break;
+      await new Promise(resolve=>setTimeout(resolve,1000));
+    }
+    if(state.status==='submitted' && opts.address){
+      const domain=opts.address.slice(opts.address.lastIndexOf('@')+1).toLowerCase();
+      if(domain) addDomainsToTargets([domain]);
+      loadSpam();
+    }
+    if(!opts.quiet) spamMsg(state.message||'The page is still loading. Check the browser window.',
+      state.status==='error'?'text-danger':state.status==='submitted'?'text-ok':'text-warn');
+    return state;
+  }catch(e){
+    if(opts.quiet) throw e;
+    spamMsg('Browser unsubscribe failed: '+e.message,'text-danger');
+    return null;
+  }
+}
+async function unsubscribeManualInBrowser(items){
+  const autoSubmit=$('unsubAutoSubmit').checked;
+  if(!(await confirmDialog({title:'Open the unsubscribe pages?',
+    message:items.length+' page(s). '+(autoSubmit?'The app submits clear unsubscribe forms.':'The app fills the email field only.')+
+      '\n\nLogin pages, CAPTCHA, and unclear forms need manual action. At most 3 windows stay open.',
+    okText:'Open pages'}))) return;
+  let submitted=0, waiting=0, failed=0, i=0;
+  for(;i<items.length;i++){
+    const item=items[i];
+    spamMsg('Unsubscribe page '+(i+1)+' of '+items.length+'.','text-muted');
+    try{
+      const state=await openUnsubscribePage(item.url,{address:item.address,confirmed:true,quiet:true,waitClose:true});
+      if(state && state.status==='submitted') submitted++;
+      else if(!state || state.status==='error'){ failed++; log('[unsubscribe] '+item.address+': '+(state?state.message:'No result.')); }
+      else { waiting++; log('[unsubscribe] '+item.address+': '+state.message); }
+    }catch(e){
+      if(/Close an unsubscribe window/i.test(e.message)) break;
+      failed++; log('[unsubscribe] '+item.address+': '+e.message);
+    }
+  }
+  spamMsg('Browser unsubscribe: '+submitted+' submitted, '+waiting+' need manual action, '+failed+' failed, '+(items.length-i)+' not opened.',
+    (failed || waiting || i<items.length)?'text-warn':'text-ok');
+  loadSpam();
+}
+$('unsubBrowserControl').onchange=()=>{
+  $('unsubAutoSubmit').disabled=!unsubBrowserOn();
+  if(!unsubBrowserOn()) $('unsubAutoSubmit').checked=false;
+};
 if($('spamUnsub')) $('spamUnsub').onclick=async()=>{
   const addrs=[...spamState.sel]; if(!addrs.length) return;
-  if(!(await confirmDialog({title:'Unsubscribe from newsletters', message:'Unsubscribe from '+addrs.length+' selected sender(s)?\n\nThe automatic ones (✉ email or one-click) are sent now via an outbound request. Any manual ones get a link ↗ to open by hand.', okText:'Unsubscribe'}))) return;
+  if(!(await confirmDialog({title:'Unsubscribe from newsletters', message:'Unsubscribe from '+addrs.length+' selected sender(s)?\n\nEmail and one-click requests are sent now. '+
+    (unsubBrowserOn()?'The app can open the remaining links with Playwright. You confirm that step separately.':'Open the remaining links by hand.'), okText:'Unsubscribe'}))) return;
   // if some of the selection were already unsubscribed, let the user re-do or skip them
   let skipDone=false;
   try{
@@ -2802,6 +2903,7 @@ if($('spamUnsub')) $('spamUnsub').onclick=async()=>{
     toast(msg+'.', warn?'border-warn/50 bg-warn/15 text-warn':'border-ok/50 bg-ok/15 text-ok');
     spamMsg(msg+'.', warn?'text-warn':'text-ok');
     spamState.offset=0; loadSpam();
+    if(manual && unsubBrowserOn()) await unsubscribeManualInBrowser(r.manual);
   }catch(e){ spamMsg('Error: '+e.message,'text-danger'); toastErr(e.message); }
 };
 if($('spamFlag')) $('spamFlag').onclick=async()=>{

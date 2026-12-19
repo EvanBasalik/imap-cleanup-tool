@@ -30,6 +30,7 @@ import threading
 import time
 import uuid
 import zipfile
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -470,6 +471,14 @@ def create_app():
         sender: str
         folders: list[str] = Field(default_factory=list)
 
+    class UnsubscribePageIn(BaseModel):
+        sid: str | None = None
+        account: str = ""
+        address: str = ""
+        url: str = Field(..., min_length=1, max_length=16384)
+        browser_control: bool = False
+        auto_submit: bool = False
+
     class SendersIn(Match):
         sid: str
         folders: list[str] = Field(default_factory=lambda: ["INBOX"])
@@ -597,7 +606,15 @@ def create_app():
         return addresses, domains, exact_domains, None
 
     # ----- app ------------------------------------------------------------- #
-    app = FastAPI(title="imap-cleanup-tool", docs_url="/api/docs")
+    @asynccontextmanager
+    async def lifespan(_app):
+        try:
+            yield
+        finally:
+            from .unsubscribe_browser import shutdown
+            shutdown()
+
+    app = FastAPI(title="imap-cleanup-tool", docs_url="/api/docs", lifespan=lifespan)
 
     @app.get("/api/meta")
     def meta() -> dict[str, Any]:
@@ -1613,6 +1630,58 @@ def create_app():
         res["unsub_email_total"] = spamstore.count_unsub_email(sess.user)
         return res
 
+    def _unsubscribe_account(sid: str | None, account: str) -> str:
+        sess = _SESSIONS.get(sid or "")
+        if sess is not None:
+            sess.touch()
+            return sess.user
+        user = account.strip().lower()
+        if user and spamstore.count(user) > 0:
+            return user
+        raise HTTPException(440, "Not connected. Click Connect.")
+
+    @app.post("/api/unsubscribe-page")
+    def unsubscribe_page(body: UnsubscribePageIn) -> dict[str, Any]:
+        user = _unsubscribe_account(body.sid, body.account)
+        from . import unsubscribe_browser
+        from .unsubscribe import prefill_coach_url, unwrap_safelinks, validate_email_address
+        if body.auto_submit and not body.browser_control:
+            raise HTTPException(400, "Enable browser control before you enable auto-submit.")
+        try:
+            url = unwrap_safelinks(body.url)
+            if body.browser_control:
+                address = body.address.strip().lower()
+
+                def on_submitted():
+                    if address:
+                        spamstore.mark_unsubscribed(
+                            user, address, "browser", "unsubscribe form submitted in the browser",
+                            datetime.now().astimezone().isoformat(timespec="seconds"))
+
+                job = unsubscribe_browser.open_page(
+                    user.lower(), url, user, body.auto_submit, on_submitted=on_submitted)
+                return job.snapshot()
+            validate_email_address(user)
+            unsubscribe_browser.validate_public_url(url, resolve=False)
+            try:
+                url = prefill_coach_url(url, user)
+            except ValueError:
+                pass
+            return {"url": url}
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(503, str(exc)) from exc
+
+    @app.get("/api/unsubscribe-page/{sid}/{job_id}")
+    def unsubscribe_page_status(sid: str, job_id: str, account: str = "") -> dict[str, Any]:
+        user = _unsubscribe_account(None if sid == "-" else sid, account)
+        from .unsubscribe_browser import get_job
+        job = get_job(user.lower(), job_id)
+        if job is None:
+            raise HTTPException(404, "The unsubscribe task was not found.")
+        return job.snapshot()
+
     @app.post("/api/sender-subjects")
     def sender_subjects(body: SenderSubjectsIn) -> dict[str, Any]:
         """Subjects (headers only) of a sender's messages - the spam-list preview.
@@ -1795,15 +1864,15 @@ def create_app():
         moved = deleted = 0
         hit: set[str] = set()
         with sess.lock:
-            junk = core.special_folder(sess.conn, "\\Junk")
-            if not junk:
-                raise HTTPException(
-                    400, "No Spam/Junk folder found on this server.")
-            if junk in folders:
-                raise HTTPException(
-                    400, "The Junk/Spam folder is in the selected folders - "
-                         "deselect it in the Cleanup tab first.")
             try:
+                junk = core.special_folder(sess.conn, "\\Junk")
+                if not junk:
+                    raise HTTPException(
+                        400, "No Spam/Junk folder found on this server.")
+                if junk in folders:
+                    raise HTTPException(
+                        400, "The Junk/Spam folder is in the selected folders - "
+                             "deselect it in the Cleanup tab first.")
                 for folder in folders:
                     m, h = core.flag_senders_as_spam(
                         sess.conn, folder, addrs, junk,
@@ -1817,7 +1886,9 @@ def create_app():
                             expunge=not gmail, gmail_trash=gmail,
                             batch_size=core.UID_CHUNK_SIZE, scan_mode="search")
             except (OSError, core.imaplib.IMAP4.error) as exc:
-                raise HTTPException(400, f"Flag-as-spam failed: {exc}") from exc
+                detail = f"Flag-as-spam failed: {exc}{_network_error_hint(exc)}"
+                sess.add_log(f"[NETWORK ERROR] {detail}")
+                raise HTTPException(502, detail) from exc
         no_mail = len(addrs) - len(hit)
         core.logger.info("Flagged %d sender(s) as spam (mode=%s) in %s: %d moved "
                          "to %r, %d deleted; %d had no mail.", len(addrs),

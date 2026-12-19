@@ -22,6 +22,24 @@ def _sender(addr, score, flagged=True, verdict=None):
 
 
 class SpamStoreTests(unittest.TestCase):
+    def test_excluded_senders_stay_listed_and_survive_reupsert(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(ss, "config_dir", return_value=Path(tmp)):
+                ss.record_from_report("me@x.com", _report([
+                    _sender("a@x.com", 9), _sender("b@x.com", 8)]), "report")
+                self.assertEqual(ss.set_excluded("me@x.com", ["A@x.com"]), 1)
+                self.assertEqual(ss.excluded_addresses("me@x.com"), ["a@x.com"])
+                self.assertEqual(ss.excluded_addresses("other@x.com"), [])
+                ss.record_from_report("me@x.com",
+                                      _report([_sender("a@x.com", 9.5)]), "run")
+                ss.update_counts("me@x.com", {"a@x.com": (7, 2)})
+                lst = ss.list_addresses("me@x.com", unsub="excluded")
+                self.assertEqual(lst["total"], 1)
+                self.assertTrue(lst["items"][0]["excluded"])
+                self.assertEqual(lst["items"][0]["messages"], 7)
+                self.assertEqual(ss.list_addresses("me@x.com")["total"], 2)
+                ss.set_excluded("me@x.com", ["a@x.com"], excluded=False)
+                self.assertEqual(ss.excluded_addresses("me@x.com"), [])
     def test_record_only_flagged_and_per_account(self):
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(ss, "config_dir", return_value=Path(tmp)):

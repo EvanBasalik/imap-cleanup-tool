@@ -1290,6 +1290,12 @@ reason + confidence) when a model was used.
   if none) for mail from each saved sender, and updates the message and unread
   counts. It is read-only. It needs a live connection. The app runs it one time
   for each connection when you open the tab. Click it again to stop it.
+- **Not spam (🛡)** - click the shield next to a sender to mark it as not spam.
+  AI Cleanup (report, run, and scheduled jobs) and **Flag senders as spam** then
+  skip that sender. The sender stays in the list with a *not spam* badge, and
+  *Refresh counts* still updates its counts. A Target-list cleanup can still
+  delete its mail. Click the shield again to undo. The *Not spam (excluded)*
+  filter lists these senders. It works offline.
 - **Remove from list** - drops them from this list only (does not touch the
   mailbox).
 - **Add domains to target list** - adds the domain of each selected sender to the

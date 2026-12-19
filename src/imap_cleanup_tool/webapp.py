@@ -466,6 +466,12 @@ def create_app():
         skip_done: bool = False   # spam-unsubscribe: skip already-unsubscribed ones
         oneclick_only: bool = False   # spam-unsubscribe: send only the RFC 8058 POST
 
+    class SpamExcludeIn(BaseModel):
+        sid: str | None = None
+        account: str | None = None
+        addresses: list[str] = Field(default_factory=list, max_length=10000)
+        excluded: bool = True
+
     class OllamaIn(BaseModel):
         model: str = Field(default="", max_length=200)
         api_base: str = Field(default="", max_length=300)
@@ -1531,9 +1537,10 @@ def create_app():
         if sess.run and sess.run.status == "running":
             raise HTTPException(409, "An operation is already running.")
         folders = body.folders or ["INBOX"]
-        # Exclusions come solely from the box (the UI pre-fills the user's own
-        # address on connect, so it is excluded by default but can be removed).
-        exclude = set((body.exclude or "").splitlines())
+        # Exclusions = the box (the UI pre-fills the user's own address on
+        # connect) plus the senders marked "not spam" in the Spam addresses tab.
+        exclude = (set((body.exclude or "").splitlines())
+                   | set(spamstore.excluded_addresses(sess.user)))
         model_cfg = _load_ai_model(body)
         # No model resolved but the user did NOT ask for a heuristic-only report:
         # fail loudly instead of silently producing a report with no AI verdicts.
@@ -1571,7 +1578,8 @@ def create_app():
         if not (body.model or "").strip():
             raise HTTPException(400, "Choose a model for AI Cleanup (LLM tab).")
         folders = body.folders or ["INBOX"]
-        exclude = set((body.exclude or "").splitlines())   # box-only (see ai-report)
+        exclude = (set((body.exclude or "").splitlines())
+                   | set(spamstore.excluded_addresses(sess.user)))   # see ai-report
         model_cfg = _load_ai_model(body)
         gmail = _is_gmail(sess.host)
         scope = _ai_scope(body)        # resolve here so 400s reach the client
@@ -2027,6 +2035,12 @@ def create_app():
         addrs = {a.strip().lower() for a in (body.addresses or []) if a.strip()}
         if not addrs:
             raise HTTPException(400, "No addresses selected.")
+        # Senders marked "not spam" are never reported to the spam filter.
+        skipped_excluded = sorted(addrs & set(spamstore.excluded_addresses(sess.user)))
+        addrs -= set(skipped_excluded)
+        if not addrs:
+            raise HTTPException(400, "All the selected senders are marked "
+                                     "\"not spam\". Undo that first.")
         delete = body.mode == "delete"
         gmail = _is_gmail(sess.host)
         # Scope = the folders selected in the Cleanup tab (same as a run).
@@ -2064,7 +2078,15 @@ def create_app():
                          no_mail)
         return {"flagged": len(hit), "moved": moved, "deleted": deleted,
                 "folder": junk, "no_mail": no_mail, "selected": len(addrs),
-                "mode": body.mode, "folders": folders}
+                "mode": body.mode, "folders": folders,
+                "skipped_excluded": skipped_excluded}
+
+    @app.post("/api/spam-exclude")
+    def spam_exclude(body: SpamExcludeIn) -> dict[str, Any]:
+        """Mark senders as "not spam" (or undo it). Works without a live session."""
+        acct = _spam_account(body.sid, body.account)
+        changed = spamstore.set_excluded(acct, body.addresses, body.excluded)
+        return {"changed": changed, "excluded": body.excluded}
 
     @app.get("/api/log/{sid}")
     def get_log(sid: str, cursor: int = 0) -> dict[str, Any]:

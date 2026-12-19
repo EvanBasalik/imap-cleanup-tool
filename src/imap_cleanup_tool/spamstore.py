@@ -54,7 +54,8 @@ def _connect() -> sqlite3.Connection:
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(spam)")}
     for col, typ in (("unsub_mailto", "TEXT"), ("unsub_http", "TEXT"),
                      ("unsub_oneclick", "INTEGER"), ("unsub_done_at", "TEXT"),
-                     ("unsub_done_method", "TEXT"), ("unsub_done_result", "TEXT")):
+                     ("unsub_done_method", "TEXT"), ("unsub_done_result", "TEXT"),
+                     ("excluded_at", "TEXT")):
         if col not in cols:
             conn.execute(f"ALTER TABLE spam ADD COLUMN {col} {typ}")
     return conn
@@ -147,7 +148,49 @@ def _row_dict(r: sqlite3.Row) -> dict:
             # outcome of a performed unsubscribe (NULL until we do one)
             "unsub_done_at": r["unsub_done_at"],
             "unsub_done_method": r["unsub_done_method"],
-            "unsub_done_result": r["unsub_done_result"]}
+            "unsub_done_result": r["unsub_done_result"],
+            # excluded = "not spam": kept in the list, skipped by AI and spam-flag
+            "excluded": bool(r["excluded_at"]), "excluded_at": r["excluded_at"]}
+
+
+def set_excluded(account: str, addresses: list, excluded: bool = True) -> int:
+    """Mark senders as "not spam" (or undo it). Returns the number of rows changed.
+
+    An excluded sender stays in the list, and its counts still refresh. AI
+    Cleanup and "Flag senders as spam" skip it.
+    """
+    account = (account or "").strip().lower()
+    addrs = [a.strip().lower() for a in (addresses or []) if a and a.strip()]
+    if not account or not addrs:
+        return 0
+    stamp = (datetime.now().astimezone().isoformat(timespec="seconds")
+             if excluded else None)
+    conn = _connect()
+    try:
+        changed = 0
+        for i in range(0, len(addrs), 400):
+            chunk = addrs[i:i + 400]
+            ph = ",".join("?" * len(chunk))
+            changed += conn.execute(
+                f"UPDATE spam SET excluded_at=? WHERE account=? AND address IN ({ph})",
+                [stamp, account] + chunk).rowcount
+        conn.commit()
+        return changed
+    finally:
+        conn.close()
+
+
+def excluded_addresses(account: str) -> list:
+    """The senders marked "not spam" for an account."""
+    account = (account or "").strip().lower()
+    conn = _connect()
+    try:
+        rows = conn.execute("SELECT address FROM spam WHERE account=?"
+                            " AND excluded_at IS NOT NULL AND excluded_at<>''"
+                            " ORDER BY address", (account,)).fetchall()
+    finally:
+        conn.close()
+    return [r["address"] for r in rows]
 
 
 def unsub_targets(account: str, addresses: list) -> list:
@@ -213,6 +256,7 @@ _UNSUB_FILTERS = {
     "manual": f"({_UNSUB_ANY} AND NOT {_UNSUB_AUTO})",
     "none": f"NOT {_UNSUB_ANY}",
     "done": _UNSUB_DONE,                  # already unsubscribed (✓ done)
+    "excluded": "(excluded_at IS NOT NULL AND excluded_at<>'')",  # marked not spam
 }
 
 

@@ -916,6 +916,7 @@ tailwind.config = { theme: { extend: {
             <option value="manual">Unsub: manual</option>
             <option value="none">Unsub: none</option>
             <option value="done">Unsub: done</option>
+            <option value="excluded">Not spam (excluded)</option>
           </select>
           <span class="tip"><span class="ic">i</span><span class="bub">Filter the list by how each sender can be unsubscribed. <b>auto (any)</b> = done for you (one-click link, or mailto via SMTP). <b>auto (one-click)</b> = an RFC 8058 one-click HTTPS request, no SMTP needed (badge <b>auto</b>). <b>auto ✉ (email)</b> = needs an unsubscribe email from your SMTP profile (badge <b>auto ✉</b>). <b>manual</b> = only a confirmation page (open each with its <b>link ↗</b>). <b>none</b> = no <code>List-Unsubscribe</code> header. <b>done</b> = already unsubscribed (<b>✓ done</b>). After a bulk Unsubscribe this jumps to <b>manual</b> so you can finish the leftovers by hand.</span></span>
         </span>
@@ -2883,7 +2884,12 @@ function renderSpam(items){
       rawLink='<a href="'+escapeHtml(rawUrl)+'" target="_blank" rel="noopener noreferrer" title="'+escapeHtml(rawUrl)+'" class="text-brand-light text-[11px] hover:underline whitespace-nowrap">'+escapeHtml(label)+' ↗</a>';
     }
     tr.innerHTML='<td class="py-2 pr-2"><input type="checkbox" data-addr="'+escapeHtml(it.address)+'" '+checked+'></td>'
-      +'<td class="py-2 pr-3 whitespace-nowrap">'+escapeHtml(it.address)
+      +'<td class="py-2 pr-3 whitespace-nowrap">'
+        +'<button type="button" class="spam-exclude mr-1 text-[12px] '+(it.excluded?'text-ok':'text-muted hover:text-ok')+'" title="'+(it.excluded
+          ?'Marked not spam on '+escapeHtml(String(it.excluded_at||'').replace('T',' ').slice(0,16))+'. AI Cleanup and Flag senders as spam skip this sender. You can still delete its mail with a Target list. Click to undo.'
+          :'Mark as not spam. AI Cleanup and Flag senders as spam then skip this sender. It stays in this list, and its counts still refresh.')+'">'+(it.excluded?'🛡️':'🛡')+'</button>'
+        +'<span class="'+(it.excluded?'opacity-60':'')+'">'+escapeHtml(it.address)+'</span>'
+        +(it.excluded?' <span class="text-ok text-[10px] border border-ok/40 rounded px-1 ml-1">not spam</span>':'')
         +' <button type="button" class="spam-preview text-brand-light text-[11px] hover:underline ml-1" title="Preview the subject lines of this sender&#39;s emails in the selected folders (message bodies are never downloaded, nothing is marked as read)">subjects</button></td>'
       +'<td class="py-2 px-2 text-center font-semibold '+sevClass+'">'+(it.score!=null?it.score:'')+'</td>'
       +'<td class="py-2 px-2 text-center">'+(it.messages||0)+'</td>'
@@ -2895,6 +2901,7 @@ function renderSpam(items){
       +'<td class="py-2 px-2">'+rawLink+'</td>';
     tr.querySelector('input').onchange=(e)=>{ const a=e.target.dataset.addr; if(e.target.checked) spamState.sel.add(a); else spamState.sel.delete(a); updateSpamSel(); };
     const pv=tr.querySelector('.spam-preview'); if(pv) pv.onclick=()=>openSubjects(it.address);
+    tr.querySelector('.spam-exclude').onclick=()=>toggleSpamExcluded(it);
     const unsubOpen=tr.querySelector('.spam-open-unsub'); if(unsubOpen) unsubOpen.onclick=()=>openUnsubscribePage(it.unsub_url,{address:it.address});
     const oneClick=tr.querySelector('.spam-oneclick-post'); if(oneClick) oneClick.onclick=()=>sendOneClickPost(it);
     const unsubLink=tr.querySelector('.spam-unsub-link'); if(unsubLink) unsubLink.onclick=(e)=>{
@@ -2913,6 +2920,14 @@ function renderSpam(items){
   updateSpamSel();
 }
 // Only https/http/mailto links from List-Unsubscribe become clickable (never javascript: etc.).
+async function toggleSpamExcluded(it){
+  const on=!it.excluded;
+  try{
+    await api('/api/spam-exclude',{sid:SID||null, account:spamAcct()||null, addresses:[it.address], excluded:on});
+    spamMsg(on?(it.address+' is marked not spam. AI Cleanup and Flag senders as spam skip it.'):(it.address+' is no longer marked not spam.'),'text-ok');
+    loadSpam();
+  }catch(e){ spamMsg('Not-spam change failed: '+e.message,'text-danger'); }
+}
 function safeUnsubHref(v){
   if(!v) return '';
   try{ const u=new URL(String(v).trim()); return ['https:','http:','mailto:'].includes(u.protocol)?u.href:''; }catch(_){ return ''; }
@@ -3218,6 +3233,7 @@ if($('spamFlag')) $('spamFlag').onclick=async()=>{
     if(choice==='delete') msg+=', deleted '+r.deleted+' more';
     msg+='.';
     if(r.no_mail) msg+=' '+r.no_mail+' had no mail in those folders (nothing to move).';
+    if(r.skipped_excluded&&r.skipped_excluded.length) msg+=' Skipped '+r.skipped_excluded.length+' sender(s) marked not spam.';
     spamMsg(msg, r.flagged?'text-ok':'text-warn'); refreshFoldersQuiet(); }
   catch(e){ spamMsg('✗ '+e.message,'text-danger'); }
 };

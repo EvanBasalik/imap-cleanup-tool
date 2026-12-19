@@ -411,6 +411,11 @@ def _run_ai(conn, args: argparse.Namespace, folders: list[str],
     exclude = {a.strip() for a in args.ai_exclude if a.strip()}
     if not args.ai_include_self:
         exclude.add(user)
+    try:  # senders marked "not spam" in the web UI's Spam addresses tab
+        from . import spamstore
+        exclude |= set(spamstore.excluded_addresses(user))
+    except Exception as exc:  # noqa: BLE001 - the spam list is optional
+        core.logger.debug("Could not read the 'not spam' senders: %s", exc)
 
     # Scope like the Move feature: filter by --rule/--targets, else whole folder.
     search_argument = None

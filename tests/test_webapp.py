@@ -373,6 +373,27 @@ class WebApiTests(unittest.TestCase):
         self.assertEqual(r.status_code, 400)
         self.assertEqual(self.client.get("/api/ollama/job/nope").status_code, 404)
 
+    def test_spam_exclude_works_offline_and_flag_skips_excluded(self):
+        from imap_cleanup_tool import core, spamstore, webapp
+        with mock.patch.object(spamstore, "count", return_value=2), \
+                mock.patch.object(spamstore, "set_excluded", return_value=1) as setx:
+            r = self.client.post("/api/spam-exclude", json={
+                "account": "Me@x.com", "addresses": ["a@x.com"], "excluded": True})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(setx.call_args.args, ("me@x.com", ["a@x.com"], True))
+        sid = "sid-flag-excl"
+        webapp._SESSIONS[sid] = webapp.Session(sid, None, "imap.x.com", 993, "u@x.com")
+        try:
+            with mock.patch.object(spamstore, "excluded_addresses",
+                                   return_value=["a@x.com"]), \
+                    mock.patch.object(core, "flag_senders_as_spam") as flag:
+                r = self.client.post("/api/spam-flag", json={
+                    "sid": sid, "addresses": ["A@x.com"], "mode": "move"})
+            self.assertEqual(r.status_code, 400)
+            flag.assert_not_called()
+        finally:
+            webapp._SESSIONS.pop(sid, None)
+
     def test_spam_recount_needs_live_session_and_sums_folders(self):
         from imap_cleanup_tool import core, spamstore, webapp
         r = self.client.post("/api/spam-recount", json={"sid": "nope"})
@@ -426,12 +447,15 @@ class WebApiTests(unittest.TestCase):
                         "prompt_tokens": 0, "completion_tokens": 0, "cost": 0}) as evaluate, \
                     mock.patch.object(scheduler, "save_ai_report", return_value=Path("report.csv")), \
                     mock.patch.object(spamstore, "all_addresses", return_value=[]), \
+                    mock.patch.object(spamstore, "excluded_addresses",
+                                      return_value=["Keep@x.com"]), \
                     mock.patch.object(spamstore, "record_from_report"), \
                     mock.patch.object(notifications, "send_notification", return_value=False):
                 response = self.client.post("/api/ai-run", json={
                     "sid": sid, "model": "test", "flag_spam": True,
                     "resume_downloads": False})
                 self.assertEqual(response.status_code, 200)
+                self.assertIn("Keep@x.com", core.build_ai_report.call_args.kwargs["exclude"])
                 self.assertIsNone(evaluate.call_args.kwargs["resume_account"])
                 for action in (delete, spam):
                     self.assertEqual(action.call_args.kwargs["uid_scope"], {b"2"})

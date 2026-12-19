@@ -164,6 +164,9 @@ class SpamStoreTests(unittest.TestCase):
                 self.assertFalse(rows["manual@x.com"]["unsub_auto"])     # plain link
                 self.assertEqual(rows["manual@x.com"]["unsub_url"],
                                  "https://x.com/page")
+                self.assertEqual(rows["auto@x.com"]["unsub_mailto"],
+                                 "mailto:u@x.com?subject=stop")
+                self.assertIsNone(rows["manual@x.com"]["unsub_mailto"])
                 self.assertFalse(rows["none@x.com"]["unsub_can"])
                 # unsub_kind drives the UI badge (email / oneclick / link / "")
                 self.assertEqual(rows["auto@x.com"]["unsub_kind"], "email")

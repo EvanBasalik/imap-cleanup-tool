@@ -142,6 +142,7 @@ def _row_dict(r: sqlite3.Row) -> dict:
             "source": r["source"], "updated_at": r["updated_at"],
             # unsubscribe info for the UI: auto badge, or a link to open
             "unsub_auto": auto, "unsub_url": http or None,
+            "unsub_mailto": mailto or None,
             "unsub_can": bool(mailto or http),
             # outcome of a performed unsubscribe (NULL until we do one)
             "unsub_done_at": r["unsub_done_at"],

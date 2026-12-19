@@ -964,8 +964,9 @@ tailwind.config = { theme: { extend: {
           <th class="py-2 px-2"><span class="spam-sort" data-sort="signals">Signals<span class="sort-caret"></span></span><span class="tip"><span class="ic">i</span><span class="bub">Boolean flags that feed the score: <b>unsub</b> = has a <code>List-Unsubscribe</code> header; <b>bulk</b> = <code>Precedence: bulk</code>; <b>pattern</b> = a bulk-looking sender name (<code>noreply@</code>, <code>newsletter@</code>, <code>no-reply@</code>…). Sorts by how many signals are set.</span></span></th>
           <th class="py-2 px-2"><span class="spam-sort" data-sort="verdict">LLM verdict<span class="sort-caret"></span></span><span class="tip"><span class="ic">i</span><span class="bub">The model's judgement (only if AI Cleanup ran with a model): <b>delete</b> or <b>keep</b>, with its reason and confidence. Sorts by verdict then confidence. Empty if heuristic-only.</span></span></th>
           <th class="py-2 px-2 text-center">Unsub<span class="tip"><span class="ic">i</span><span class="bub">How each sender can be unsubscribed (from its <code>List-Unsubscribe</code>): <b class="text-ok">✓ done</b> = already unsubscribed (hover for the method, date and result); <b class="text-ok">auto</b> = automatic, a one-click HTTPS request (no SMTP needed, used first when the sender offers it); <b class="text-ok">auto ✉</b> = automatic, an email sent from your active SMTP profile (only when no one-click link exists); <b>link ↗</b> = a confirmation page you open by hand; <b class="text-warn">rescan</b> = header seen but no link stored yet (run a fresh AI report; if it persists, clear the cache and retry); <b>none</b> = no <code>List-Unsubscribe</code>, so it can't be unsubscribed from here. Use the <b>Unsubscribe</b> button on selected rows, or the <b>Unsub filter</b> above to narrow the list.</span></span></th>
+          <th class="py-2 px-2">Unsub link<span class="tip"><span class="ic">i</span><span class="bub">The raw unsubscribe link from the sender's <code>List-Unsubscribe</code> header. Click it to open the page in a new tab, with no browser control and no changes to the link. A <code>mailto:</code> link opens your mail app. Empty when the header has no link.</span></span></th>
         </tr></thead>
-        <tbody id="spamBody"><tr><td colspan="9" class="py-6 text-center text-muted text-xs">No spam addresses yet - run an AI Cleanup report first.</td></tr></tbody>
+        <tbody id="spamBody"><tr><td colspan="10" class="py-6 text-center text-muted text-xs">No spam addresses yet - run an AI Cleanup report first.</td></tr></tbody>
       </table>
     </div>
     <div class="flex items-center justify-between mt-3 text-sm">
@@ -2736,7 +2737,7 @@ function renderSpam(items){
   $('spamAccount').textContent = SID? ('· '+($('user').value||'')) : '· not connected';
   $('spamTotalCount').textContent='('+spamState.total+')';
   const body=$('spamBody'); body.innerHTML='';
-  if(!items.length){ const why = spamState.search ? ' match your search' : (spamState.unsub&&spamState.unsub!=='all' ? ' match this Unsub filter' : ' yet - run an AI Cleanup report first'); body.innerHTML='<tr><td colspan="9" class="py-6 text-center text-muted text-xs">No spam addresses'+why+'.</td></tr>'; }
+  if(!items.length){ const why = spamState.search ? ' match your search' : (spamState.unsub&&spamState.unsub!=='all' ? ' match this Unsub filter' : ' yet - run an AI Cleanup report first'); body.innerHTML='<tr><td colspan="10" class="py-6 text-center text-muted text-xs">No spam addresses'+why+'.</td></tr>'; }
   items.forEach(it=>{
     const tr=document.createElement('tr'); tr.className='border-b border-line/60 hover:bg-white/5';
     const sig=[it.list_unsubscribe?'unsub':'', it.bulk?'bulk':'', it.sender_pattern?'pattern':''].filter(Boolean).join(', ')||'-';
@@ -2762,6 +2763,13 @@ function renderSpam(items){
     if(!it.unsub_done_at && it.unsub_url){
       unsubCell+=' <button type="button" class="spam-open-unsub text-brand-light text-[11px] hover:underline" title="Uses browser control when enabled.">open page</button>';
     }
+    let rawLink='<span class="text-muted text-[11px]">-</span>';
+    const rawUrl=safeUnsubHref(it.unsub_url)||safeUnsubHref(it.unsub_mailto);
+    if(rawUrl){
+      let label=rawUrl;
+      try{ const u=new URL(rawUrl); label=u.protocol==='mailto:'?('✉ '+u.pathname):u.hostname; }catch(_){}
+      rawLink='<a href="'+escapeHtml(rawUrl)+'" target="_blank" rel="noopener noreferrer" title="'+escapeHtml(rawUrl)+'" class="text-brand-light text-[11px] hover:underline whitespace-nowrap">'+escapeHtml(label)+' ↗</a>';
+    }
     tr.innerHTML='<td class="py-2 pr-2"><input type="checkbox" data-addr="'+escapeHtml(it.address)+'" '+checked+'></td>'
       +'<td class="py-2 pr-3 whitespace-nowrap">'+escapeHtml(it.address)
         +' <button type="button" class="spam-preview text-brand-light text-[11px] hover:underline ml-1" title="Preview the subject lines of this sender&#39;s emails in the selected folders (message bodies are never downloaded, nothing is marked as read)">subjects</button></td>'
@@ -2771,7 +2779,8 @@ function renderSpam(items){
       +'<td class="py-2 px-2 text-center">'+(it.per_week!=null?it.per_week:'')+'</td>'
       +'<td class="py-2 px-2 text-muted text-xs whitespace-nowrap">'+sig+'</td>'
       +'<td class="py-2 px-2"><span class="whitespace-nowrap">'+verdict+conf+'</span>'+reason+'</td>'
-      +'<td class="py-2 px-2 text-center">'+unsubCell+'</td>';
+      +'<td class="py-2 px-2 text-center">'+unsubCell+'</td>'
+      +'<td class="py-2 px-2">'+rawLink+'</td>';
     tr.querySelector('input').onchange=(e)=>{ const a=e.target.dataset.addr; if(e.target.checked) spamState.sel.add(a); else spamState.sel.delete(a); updateSpamSel(); };
     const pv=tr.querySelector('.spam-preview'); if(pv) pv.onclick=()=>openSubjects(it.address);
     const unsubOpen=tr.querySelector('.spam-open-unsub'); if(unsubOpen) unsubOpen.onclick=()=>openUnsubscribePage(it.unsub_url);
@@ -2789,6 +2798,11 @@ function renderSpam(items){
   $('spamSelectAll').checked = items.length>0 && items.every(it=>spamState.sel.has(it.address));
   updateSpamSortCarets();
   updateSpamSel();
+}
+// Only https/http/mailto links from List-Unsubscribe become clickable (never javascript: etc.).
+function safeUnsubHref(v){
+  if(!v) return '';
+  try{ const u=new URL(String(v).trim()); return ['https:','http:','mailto:'].includes(u.protocol)?u.href:''; }catch(_){ return ''; }
 }
 function updateSpamSortCarets(){
   document.querySelectorAll('#tab-spam .spam-sort').forEach(s=>{

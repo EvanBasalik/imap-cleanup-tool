@@ -1269,6 +1269,8 @@ reason + confidence) when a model was used.
 **Browser control (Playwright)** opens unsubscribe links in a separate browser window.
 Select **Submit the unsubscribe form automatically** to enable auto-submit for clear forms.
 Bulk **Unsubscribe** processes remaining links one at a time.
+If **Browser control** is off when some senders need a page, the app asks whether to open them with Playwright.
+The app saves the three browser options in your browser, so they stay selected after a reload.
 At most three windows stay open.
 
 With auto-submit, the app works through a page in up to five steps:

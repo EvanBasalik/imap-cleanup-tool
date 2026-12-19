@@ -2851,9 +2851,9 @@ async function openUnsubscribePage(url, opts={}){
     return null;
   }
 }
-async function unsubscribeManualInBrowser(items){
+async function unsubscribeManualInBrowser(items, opts={}){
   const autoSubmit=$('unsubAutoSubmit').checked;
-  if(!(await confirmDialog({title:'Open the unsubscribe pages?',
+  if(!opts.skipConfirm && !(await confirmDialog({title:'Open the unsubscribe pages?',
     message:items.length+' page(s). '+(autoSubmit?'The app clicks only clear unsubscribe, confirm, and save controls.':'The app fills the email field only.')+
       '\n\nLogin pages, CAPTCHA, and unclear forms need manual action. At most 3 windows stay open.',
     okText:'Open pages'}))) return;
@@ -2888,7 +2888,40 @@ $('unsubAutoSubmit').onchange=()=>{
   const on=$('unsubAutoSubmit').checked;
   $('unsubAiHelp').disabled=!on;
   if(!on) $('unsubAiHelp').checked=false;
+  persistUnsubOptions();
 };
+$('unsubAiHelp').addEventListener('change', persistUnsubOptions);
+function persistUnsubOptions(){
+  try{ localStorage.setItem('icw_unsub_opts', JSON.stringify({browser:unsubBrowserOn(),
+    submit:$('unsubAutoSubmit').checked, ai:$('unsubAiHelp').checked})); }catch(_){}
+}
+function setUnsubOptions(browser, submit, ai){
+  $('unsubBrowserControl').checked=!!browser;
+  $('unsubAutoSubmit').checked=!!(browser && submit);
+  $('unsubAiHelp').checked=!!(browser && submit && ai);
+  $('unsubBrowserControl').onchange();
+}
+(function restoreUnsubOptions(){
+  let o=null; try{ o=JSON.parse(localStorage.getItem('icw_unsub_opts')||'null'); }catch(_){}
+  if(o) setUnsubOptions(o.browser, o.submit, o.ai);
+})();
+// The Playwright pass for "need a page" senders. If browser control is off,
+// ask, so the senders do not silently stay as links only.
+async function openManualPages(items){
+  if(!items || !items.length) return;
+  if(unsubBrowserOn()){ await unsubscribeManualInBrowser(items); return; }
+  const choice=await choiceDialog({
+    title:'Open the pages with Playwright?',
+    message:items.length+' sender(s) need an unsubscribe page. Browser control is off.\n\n'+
+      'The app can open each page in a Playwright window. Login pages, CAPTCHA, and unclear forms need manual action. At most 3 windows stay open.',
+    choices:[
+      {key:'submit', label:'Open and submit automatically'},
+      {key:'fill',   label:'Open and fill the email field only'}
+    ]});
+  if(!choice) return;
+  setUnsubOptions(true, choice==='submit', $('unsubAiHelp').checked);
+  await unsubscribeManualInBrowser(items, {skipConfirm:true});
+}
 if($('spamUnsub')) $('spamUnsub').onclick=async()=>{
   const addrs=[...spamState.sel]; if(!addrs.length) return;
   if(!(await confirmDialog({title:'Unsubscribe from newsletters', message:'Unsubscribe from '+addrs.length+' selected sender(s)?\n\nEmail and one-click requests are sent now. '+
@@ -2959,7 +2992,7 @@ if($('spamUnsub')) $('spamUnsub').onclick=async()=>{
     toast(msg+'.', warn?'border-warn/50 bg-warn/15 text-warn':'border-ok/50 bg-ok/15 text-ok');
     spamMsg(msg+'.', warn?'text-warn':'text-ok');
     spamState.offset=0; loadSpam();
-    if(manual && unsubBrowserOn()) await unsubscribeManualInBrowser(r.manual);
+    if(manual) await openManualPages(r.manual);
   }catch(e){ spamMsg('Error: '+e.message,'text-danger'); toastErr(e.message); }
 };
 if($('spamFlag')) $('spamFlag').onclick=async()=>{

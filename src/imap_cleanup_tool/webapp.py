@@ -478,6 +478,8 @@ def create_app():
         url: str = Field(..., min_length=1, max_length=16384)
         browser_control: bool = False
         auto_submit: bool = False
+        ai_model: str = ""
+        ai_secret: str = ""
 
     class SendersIn(Match):
         sid: str
@@ -1647,19 +1649,35 @@ def create_app():
         from .unsubscribe import prefill_coach_url, unwrap_safelinks, validate_email_address
         if body.auto_submit and not body.browser_control:
             raise HTTPException(400, "Enable browser control before you enable auto-submit.")
+        chooser = None
+        if body.ai_model.strip():
+            if not body.auto_submit:
+                raise HTTPException(400, "Enable auto-submit before you enable AI page help.")
+            try:
+                model_cfg = llm.load_model(body.ai_model.strip(), body.ai_secret)
+            except llm.LLMError as exc:
+                raise HTTPException(400, str(exc)) from exc
+            if not ai._is_local_model(model_cfg):
+                raise HTTPException(
+                    400, "AI page help needs a local (Ollama) model. "
+                         "A cloud model can receive the page text and unsubscribe tokens.")
+
+            def chooser(text, controls):
+                return ai.choose_unsubscribe_control(model_cfg, text, controls)
         try:
             url = unwrap_safelinks(body.url)
             if body.browser_control:
                 address = body.address.strip().lower()
 
-                def on_submitted():
+                def on_confirmed():
                     if address:
                         spamstore.mark_unsubscribed(
-                            user, address, "browser", "unsubscribe form submitted in the browser",
+                            user, address, "browser", "unsubscribe confirmed in the browser",
                             datetime.now().astimezone().isoformat(timespec="seconds"))
 
                 job = unsubscribe_browser.open_page(
-                    user.lower(), url, user, body.auto_submit, on_submitted=on_submitted)
+                    user.lower(), url, user, body.auto_submit,
+                    on_confirmed=on_confirmed, chooser=chooser)
                 return job.snapshot()
             validate_email_address(user)
             unsubscribe_browser.validate_public_url(url, resolve=False)

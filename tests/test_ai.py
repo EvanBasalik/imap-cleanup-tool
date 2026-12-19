@@ -568,6 +568,30 @@ class ModelTimeoutTests(unittest.TestCase):
                         self.assertEqual(batch.call_args.args[1]["timeout"], expected)
 
 
+class UnsubscribeChooserTests(unittest.TestCase):
+    def test_choice_must_be_a_valid_control_index(self):
+        import sys
+        import types
+        from unittest.mock import patch
+
+        controls = [{"kind": "button", "label": "Unsubscribe"},
+                    {"kind": "button", "label": "Opt out"}]
+        fake = types.ModuleType("litellm")
+        cases = [('{"choice": 1}', 1), ('{"choice": 2}', None),
+                 ('{"choice": true}', None), ('{"choice": null}', None),
+                 ('no json', None)]
+        with patch.dict(sys.modules, {"litellm": fake}):
+            for content, expected in cases:
+                with self.subTest(content=content):
+                    resp = types.SimpleNamespace(choices=[types.SimpleNamespace(
+                        message=types.SimpleNamespace(content=content))])
+                    with patch.object(ai, "_call_once", return_value=resp) as call:
+                        self.assertEqual(ai.choose_unsubscribe_control(
+                            {"model": "ollama/llama3"}, "Unsubscribe", controls), expected)
+                    self.assertIn('"label": "Opt out"',
+                                  call.call_args.args[1]["messages"][1]["content"])
+
+
 class CliWeightTests(unittest.TestCase):
     def test_parse_weights_ok(self):
         from imap_cleanup_tool.cli import _parse_ai_weights

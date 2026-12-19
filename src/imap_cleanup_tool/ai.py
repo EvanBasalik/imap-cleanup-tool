@@ -251,6 +251,51 @@ def _evaluate_batch(litellm, base_kwargs: dict, senders: list[dict],
                        f"{max_retries} attempts ({last_err}).")
 
 
+_UNSUBSCRIBE_SYSTEM = (
+    "You help a user unsubscribe from a mailing list on a web page. You get the "
+    "page text and a numbered list of controls. Choose the ONE control that moves "
+    "the user toward unsubscribing from all marketing email from this sender. "
+    "Never choose a control that subscribes, signs in, keeps the subscription, "
+    "or changes the email address. If no control is clearly correct, choose null. "
+    'Reply with JSON only: {"choice": <number or null>, "reason": "<short reason>"}')
+
+
+def choose_unsubscribe_control(model_cfg: dict, page_text: str, controls: list[dict],
+                               timeout: int | None = None) -> int | None:
+    """Ask the model which control to use on an unclear unsubscribe page.
+
+    Return an index into ``controls``, or None when the model finds no clear
+    control. The caller must restrict ``controls`` to allowed actions.
+    """
+    try:
+        import litellm
+    except ModuleNotFoundError as exc:  # pragma: no cover - depends on extra
+        raise RuntimeError("AI features need the [ai] extra: "
+                           "pip install \"imap-cleanup-tool[ai]\"") from exc
+    if timeout is None:
+        timeout = 120
+    kwargs = {"model": model_cfg["model"], "temperature": 0, "timeout": timeout}
+    if model_cfg.get("api_key"):
+        kwargs["api_key"] = model_cfg["api_key"]
+    if model_cfg.get("api_base"):
+        kwargs["api_base"] = model_cfg["api_base"]
+    items = [{"n": i, "type": c.get("kind", ""), "label": c.get("label", ""),
+              "checked": bool(c.get("checked"))} for i, c in enumerate(controls)]
+    kwargs["messages"] = [
+        {"role": "system", "content": _UNSUBSCRIBE_SYSTEM},
+        {"role": "user", "content": json.dumps(
+            {"page_text": page_text[:3000], "controls": items}, ensure_ascii=False)}]
+    try:
+        resp = _call_once(litellm, kwargs)
+    except Exception as exc:  # noqa: BLE001 - report a clear error
+        raise _friendly_llm_error(exc, model_cfg["model"]) from exc
+    raw = _extract_json(resp.choices[0].message.content)
+    choice = raw.get("choice") if isinstance(raw, dict) else None
+    if isinstance(choice, bool) or not isinstance(choice, int):
+        return None
+    return choice if 0 <= choice < len(controls) else None
+
+
 def _batch_cost(model_cfg: dict, pt: int, ct: int):
     """Cost for pt/ct tokens, or None when the model has no cost tracking."""
     if not model_cfg.get("track_costs"):

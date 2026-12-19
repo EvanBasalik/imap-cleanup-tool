@@ -1267,8 +1267,25 @@ reason + confidence) when a model was used.
 Select **Submit the unsubscribe form automatically** to enable auto-submit for clear forms.
 Bulk **Unsubscribe** processes remaining links one at a time.
 At most three windows stay open.
-Login pages, CAPTCHA, and unclear forms need manual action.
-A submitted request does not prove removal from a mailing list.
+
+With auto-submit, the app works through a page in up to five steps:
+
+- It fills an empty email field with the mailbox address. It stops if the field holds a different address.
+- It selects one clear "unsubscribe from all" option on a preference page.
+- It clicks only clear unsubscribe, confirm, or save controls. It clicks a save control only after a change.
+- It does not click controls such as "Keep me subscribed", "Cancel", or "Sign in".
+- It does not follow links or send forms to a different site.
+- It stops after 90 seconds, or after 300 seconds with the AI option.
+
+Login pages, CAPTCHA, error pages, and pages with more than one possible control need manual action.
+The app marks a sender as unsubscribed only when the page shows a confirmation, such as "You have been unsubscribed".
+If the page gets the request but shows no confirmation, the window stays open for a check.
+If you finish a page by hand and the page shows a confirmation, the app also records the sender.
+
+Select **Use the local AI model for unclear pages** to let the model choose when the fixed rules find no clear control.
+This option needs auto-submit and a local (Ollama) model from the **Cleanup** tab.
+The model chooses only from the allowed controls, and it never types text.
+The app removes links and the mailbox address from the page text before it sends the text to the model.
 
 Install the optional browser extra with `pip install "imap-cleanup-tool[browser]"`.
 On Windows, Playwright uses Microsoft Edge.

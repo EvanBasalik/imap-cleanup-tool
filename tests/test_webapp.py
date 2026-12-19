@@ -114,7 +114,7 @@ class WebApiTests(unittest.TestCase):
                     self.assertEqual(response.json()["job_id"], job.id)
                     self.assertTrue(opened.call_args.args[3])
                     mark.assert_not_called()
-                    opened.call_args.kwargs["on_submitted"]()
+                    opened.call_args.kwargs["on_confirmed"]()
                     self.assertEqual(mark.call_args.args[:3],
                                      (sess.user, "news@x.com", "browser"))
 
@@ -145,6 +145,30 @@ class WebApiTests(unittest.TestCase):
                     "auto_submit": True})
                 self.assertEqual(response.status_code, 400)
                 opened.assert_not_called()
+
+    def test_browser_ai_help_needs_a_local_model(self):
+        from imap_cleanup_tool import webapp, unsubscribe_browser
+
+        sess = webapp.Session("sid-browser-ai", None, "imap.x.com", 993, "u@x.com")
+        request = {"sid": sess.sid, "url": "https://newsletter.example/",
+                   "browser_control": True, "auto_submit": True, "ai_model": "m"}
+        job = unsubscribe_browser.BrowserJob(sess.user)
+        with mock.patch.dict(webapp._SESSIONS, {sess.sid: sess}), \
+                mock.patch.object(unsubscribe_browser, "open_page", return_value=job) as opened:
+            with mock.patch.object(webapp.llm, "load_model",
+                                   return_value={"model": "openai/gpt-4o-mini"}):
+                response = self.client.post("/api/unsubscribe-page", json=request)
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("local", response.json()["detail"])
+                opened.assert_not_called()
+            with mock.patch.object(webapp.llm, "load_model",
+                                   return_value={"model": "ollama/llama3"}):
+                response = self.client.post("/api/unsubscribe-page", json=request)
+                self.assertEqual(response.status_code, 200)
+                self.assertIsNotNone(opened.call_args.kwargs["chooser"])
+            response = self.client.post("/api/unsubscribe-page", json={
+                **request, "auto_submit": False})
+            self.assertEqual(response.status_code, 400)
 
     def test_refresh_folders_without_session_is_rejected(self):
         r = self.client.post("/api/refresh-folders", json={"sid": "nope"})

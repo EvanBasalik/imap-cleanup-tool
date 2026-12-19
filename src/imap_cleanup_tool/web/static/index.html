@@ -898,6 +898,7 @@ tailwind.config = { theme: { extend: {
     <div class="flex items-center gap-2 flex-wrap mb-3">
       <label class="flex items-center gap-1 text-xs text-muted"><input id="unsubBrowserControl" type="checkbox">Browser control (Playwright)</label>
       <label class="flex items-center gap-1 text-xs text-muted"><input id="unsubAutoSubmit" type="checkbox" disabled>Submit the unsubscribe form automatically</label>
+      <label class="flex items-center gap-1 text-xs text-muted" title="Uses the local (Ollama) model selected on the Cleanup tab. It chooses only among allowed unsubscribe controls."><input id="unsubAiHelp" type="checkbox" disabled>Use the local AI model for unclear pages</label>
       <label class="flex items-center gap-1.5 text-xs text-muted"><input id="spamSelectAll" type="checkbox"> Select all (this page)</label>
       <button id="spamSelectAllAcct" type="button" class="text-xs text-brand-light hover:underline">select all <span id="spamTotalCount"></span></button>
       <span class="flex-1"></span>
@@ -911,7 +912,8 @@ tailwind.config = { theme: { extend: {
       <button id="spamRemove" class="px-3 py-1.5 rounded-lg border border-line text-danger hover:underline text-sm" disabled>Remove from list</button>
     </div>
     <p class="text-xs text-muted mb-3">Browser control opens unsubscribe links in a separate window. Auto-submit needs its own checkbox.
-      Login pages, CAPTCHA, and unclear forms need manual action. A submitted request does not prove removal from a mailing list.</p>
+      Auto-submit handles confirm pages, "unsubscribe from all" options, and up to 5 steps. Login pages, CAPTCHA, and unclear forms need manual action.
+      The app marks a sender as unsubscribed only when the page shows a confirmation.</p>
     <div class="overflow-x-auto">
       <table class="w-full min-w-[680px] text-sm border-collapse">
         <thead><tr class="text-muted text-xs text-left border-b border-line">
@@ -2786,32 +2788,58 @@ if($('spamAddBtn')) $('spamAddBtn').onclick=async()=>{
   catch(e){ spamMsg('Error: '+e.message,'text-danger'); }
 };
 function unsubBrowserOn(){ return $('unsubBrowserControl').checked; }
+function unsubDomainDone(address){
+  const domain=address.slice(address.lastIndexOf('@')+1).toLowerCase();
+  if(domain) addDomainsToTargets([domain]);
+  loadSpam();
+}
+function unsubStateClass(status){
+  return status==='error'?'text-danger':status==='confirmed'?'text-ok':'text-warn';
+}
 async function openUnsubscribePage(url, opts={}){
   const account=($('user').value||'').trim();
   const autoSubmit=unsubBrowserOn() && $('unsubAutoSubmit').checked;
+  const aiHelp=autoSubmit && $('unsubAiHelp').checked;
   if(autoSubmit && !opts.confirmed && !(await confirmDialog({
     title:'Submit the unsubscribe form?',
-    message:opts.address+'\n\nThe app submits the form only when the email field and unsubscribe button are clear.',
+    message:opts.address+'\n\nThe app clicks only clear unsubscribe, confirm, and save controls.',
     okText:'Unsubscribe'}))) return null;
   try{
     const job=await api('/api/unsubscribe-page',{
       sid:SID, account, address:opts.address||'', url,
-      browser_control:unsubBrowserOn(), auto_submit:autoSubmit});
-    let state=job;
-    for(let i=0;i<60;i++){
+      browser_control:unsubBrowserOn(), auto_submit:autoSubmit,
+      ai_model:aiHelp?($('aiModel').value||''):'', ai_secret:aiHelp?($('aiSecret').value||''):''});
+    const poll=async()=>{
       const response=await fetch('/api/unsubscribe-page/'+encodeURIComponent(SID||'-')+'/'+encodeURIComponent(job.job_id)+'?account='+encodeURIComponent(account));
-      state=await response.json();
-      if(!response.ok) throw new Error(state.detail||response.statusText);
-      if(state.status!=='opening' && !(opts.waitClose && state.status==='submitted' && !state.closed)) break;
+      const body=await response.json();
+      if(!response.ok) throw new Error(body.detail||response.statusText);
+      return body;
+    };
+    let state=job;
+    for(let i=0;i<400;i++){
+      state=await poll();
+      if(state.status!=='opening' && !(opts.waitClose && state.status==='confirmed' && !state.closed)) break;
       await new Promise(resolve=>setTimeout(resolve,1000));
     }
-    if(state.status==='submitted' && opts.address){
-      const domain=opts.address.slice(opts.address.lastIndexOf('@')+1).toLowerCase();
-      if(domain) addDomainsToTargets([domain]);
-      loadSpam();
-    }
+    if(state.status==='confirmed' && opts.address) unsubDomainDone(opts.address);
     if(!opts.quiet) spamMsg(state.message||'The page is still loading. Check the browser window.',
-      state.status==='error'?'text-danger':state.status==='submitted'?'text-ok':'text-warn');
+      unsubStateClass(state.status));
+    if(!opts.waitClose && opts.address && !state.closed && ['filled','manual','submitted'].includes(state.status)){
+      // The user can finish the page by hand. Watch for the confirmation.
+      (async()=>{
+        for(let i=0;i<600;i++){
+          await new Promise(resolve=>setTimeout(resolve,2000));
+          let next;
+          try{ next=await poll(); }catch(e){ return; }
+          if(next.status==='confirmed'){
+            unsubDomainDone(opts.address);
+            if(!opts.quiet) spamMsg(opts.address+': '+next.message,'text-ok');
+            return;
+          }
+          if(next.closed) return;
+        }
+      })();
+    }
     return state;
   }catch(e){
     if(opts.quiet) throw e;
@@ -2822,16 +2850,16 @@ async function openUnsubscribePage(url, opts={}){
 async function unsubscribeManualInBrowser(items){
   const autoSubmit=$('unsubAutoSubmit').checked;
   if(!(await confirmDialog({title:'Open the unsubscribe pages?',
-    message:items.length+' page(s). '+(autoSubmit?'The app submits clear unsubscribe forms.':'The app fills the email field only.')+
+    message:items.length+' page(s). '+(autoSubmit?'The app clicks only clear unsubscribe, confirm, and save controls.':'The app fills the email field only.')+
       '\n\nLogin pages, CAPTCHA, and unclear forms need manual action. At most 3 windows stay open.',
     okText:'Open pages'}))) return;
-  let submitted=0, waiting=0, failed=0, i=0;
+  let confirmed=0, waiting=0, failed=0, i=0;
   for(;i<items.length;i++){
     const item=items[i];
     spamMsg('Unsubscribe page '+(i+1)+' of '+items.length+'.','text-muted');
     try{
       const state=await openUnsubscribePage(item.url,{address:item.address,confirmed:true,quiet:true,waitClose:true});
-      if(state && state.status==='submitted') submitted++;
+      if(state && state.status==='confirmed') confirmed++;
       else if(!state || state.status==='error'){ failed++; log('[unsubscribe] '+item.address+': '+(state?state.message:'No result.')); }
       else { waiting++; log('[unsubscribe] '+item.address+': '+state.message); }
     }catch(e){
@@ -2839,13 +2867,19 @@ async function unsubscribeManualInBrowser(items){
       failed++; log('[unsubscribe] '+item.address+': '+e.message);
     }
   }
-  spamMsg('Browser unsubscribe: '+submitted+' submitted, '+waiting+' need manual action, '+failed+' failed, '+(items.length-i)+' not opened.',
+  spamMsg('Browser unsubscribe: '+confirmed+' confirmed, '+waiting+' need a check or manual action, '+failed+' failed, '+(items.length-i)+' not opened.',
     (failed || waiting || i<items.length)?'text-warn':'text-ok');
   loadSpam();
 }
 $('unsubBrowserControl').onchange=()=>{
   $('unsubAutoSubmit').disabled=!unsubBrowserOn();
   if(!unsubBrowserOn()) $('unsubAutoSubmit').checked=false;
+  $('unsubAutoSubmit').onchange();
+};
+$('unsubAutoSubmit').onchange=()=>{
+  const on=$('unsubAutoSubmit').checked;
+  $('unsubAiHelp').disabled=!on;
+  if(!on) $('unsubAiHelp').checked=false;
 };
 if($('spamUnsub')) $('spamUnsub').onclick=async()=>{
   const addrs=[...spamState.sel]; if(!addrs.length) return;

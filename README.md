@@ -393,6 +393,9 @@ address included too, and add any other senders to skip (one per line). On the C
 the same default applies - pass `--ai-include-self` to include your own address,
 or `--ai-exclude ADDR` to skip more.
 
+The web app saves the Exclude box in your browser, so the list comes back when you
+reload the page. Click **Clear** above the box to empty the list.
+
 Like **Move**, AI Cleanup honors the active **filter** (target list or rule) when
 one is set, or scans the **whole folder** when none is - so you can point it at a
 single noisy domain or let it sweep everything.

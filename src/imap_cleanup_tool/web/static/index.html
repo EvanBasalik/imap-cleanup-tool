@@ -361,7 +361,8 @@ tailwind.config = { theme: { extend: {
       </div>
       <div class="mt-3">
         <label class="text-xs text-muted flex items-center mb-1">Exclude addresses (one per line)
-          <span class="tip"><span class="ic">i</span><span class="bub">Senders to <b>skip</b>. With <b>AI Cleanup</b> they are left out of the analysis; in <b>manual</b> mode they are excluded from <b>Count</b>, <b>Run</b>, <b>Export</b> and <b>List senders</b> (not <b>Empty folder</b>, which deletes everything). Your own mailbox address is <b>pre-filled on connect</b> - remove it to include your own mail too. One address per line.</span></span>
+          <span class="tip"><span class="ic">i</span><span class="bub">Senders to <b>skip</b>. With <b>AI Cleanup</b> they are left out of the analysis; in <b>manual</b> mode they are excluded from <b>Count</b>, <b>Run</b>, <b>Export</b> and <b>List senders</b> (not <b>Empty folder</b>, which deletes everything). Your own mailbox address is <b>pre-filled on connect</b> - remove it to include your own mail too. One address per line. The list is <b>saved in this browser</b> and comes back when you reload the page. Use <b>Clear</b> to empty it.</span></span>
+          <button id="btnClearExclude" type="button" class="ml-auto text-xs text-danger hover:underline">Clear</button>
         </label>
         <textarea id="aiExclude" rows="2" class="field console" placeholder="me@example.com&#10;boss@work.com"></textarea>
       </div>
@@ -2986,7 +2987,13 @@ if($('btnOAuthSignin')) $('btnOAuthSignin').onclick=()=>oauthSignin({target:'ima
 if($('btnSmtpOAuth')) $('btnSmtpOAuth').onclick=()=>oauthSignin({target:'smtp', provider:(currentSmtpProvider().oauth_provider||'')});
 document.querySelectorAll('input[name=mode]').forEach(r=> r.onchange=()=>{ const mode=document.querySelector('input[name=mode]:checked').value; try{localStorage.setItem('icw_mode',mode);}catch(_){} const rule=mode==='rule'; $('paneRule').classList.toggle('hidden',!rule); $('paneTargets').classList.toggle('hidden',rule); refreshConditional(); });
 $('targets').addEventListener('input', ()=>{ try{localStorage.setItem('icw_targets',$('targets').value);}catch(_){} updateJobSummary(); });
-if($('aiExclude')) $('aiExclude').addEventListener('input', updateJobSummary);
+function persistExclude(){ try{ if($('aiExclude')) localStorage.setItem('icw_exclude',$('aiExclude').value); }catch(_){} }
+if($('aiExclude')) $('aiExclude').addEventListener('input', ()=>{ persistExclude(); updateJobSummary(); });
+if($('btnClearExclude')) $('btnClearExclude').onclick=()=>{
+  if(!$('aiExclude').value.trim()) return;
+  $('aiExclude').value=''; selfExcludeAddr=''; persistExclude(); updateJobSummary();
+  log('Exclude list cleared.');
+};
 $('btnAddFolder').onclick=()=>{ const v=$('manualFolder').value.trim(); if(!v){ toastErr('Enter a folder / label name first.'); return; } if(!selectedFolders.includes(v))selectedFolders.push(v); if(!knownFolders.some(f=>f.name===v))knownFolders.push({name:v,count:null}); $('manualFolder').value=''; renderFolders(); };
 async function createServerFolder(name){
   if(!SID){ log('[ERROR] Connect first to create a folder on the server.'); return false; }
@@ -3076,6 +3083,7 @@ function removeSelfExclude(){
       .filter(l=>l.toLowerCase()!==selfExcludeAddr.toLowerCase()).join('\n');
   });
   selfExcludeAddr='';
+  persistExclude();
 }
 function prefillSelfExclude(){
   removeSelfExclude();                                  // drop the previous account's entry
@@ -3085,6 +3093,7 @@ function prefillSelfExclude(){
     if(!lines.some(l=>l.toLowerCase()===addr.toLowerCase())){ lines.unshift(addr); box.value=lines.join('\n'); }
   });
   selfExcludeAddr=addr;
+  persistExclude();
 }
 $('btnDisconnect').onclick=async()=>{ if(SID){ try{await api('/api/disconnect/'+SID);}catch(e){} } localStorage.removeItem('icw_sid'); SID=null; connectedProfile=''; knownFolders=[]; selectedFolders=['INBOX']; renderFolders(); setStatus(false,'disconnected'); setConnectedUI(false); removeSelfExclude(); loadAiReports(); refreshLoadSpam(); refreshCacheInfo(); Object.keys(unlockedSecrets).forEach(k=>delete unlockedSecrets[k]); smtpNotifySecret=''; refreshConditional(); if($('tab-scheduling') && !$('tab-scheduling').classList.contains('hidden')) loadJobs(); log('Disconnected.'); };
 $('btnValidate').onclick=async()=>{ try{ const d=await api('/api/validate-rule',{tree:toTree(ROOT)}); $('ruleOut').textContent='OK → SEARCH '+d.search; $('ruleOut').className='text-xs text-ok ml-2'; }catch(e){ $('ruleOut').textContent=e.message; $('ruleOut').className='text-xs text-danger ml-2'; } };
@@ -3813,6 +3822,7 @@ $('btnDeleteProfile').onclick=async ()=>{
 
 function restoreUiState(){
   const t=localStorage.getItem('icw_targets'); if(t!=null) $('targets').value=t;
+  const ex=localStorage.getItem('icw_exclude'); if(ex!=null && $('aiExclude')) $('aiExclude').value=ex;
   const mode=localStorage.getItem('icw_mode');
   if(mode==='rule'||mode==='targets'){ const r=document.querySelector('input[name=mode][value="'+mode+'"]'); if(r) r.checked=true; }
   const rule=document.querySelector('input[name=mode]:checked').value==='rule';

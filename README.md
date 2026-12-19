@@ -405,7 +405,9 @@ the tool seeds two ready-to-use defaults you can edit or delete: **`gpt-4o-mini`
 - **Local & private (recommended):** an Ollama model (e.g. `ollama/llama3`) keeps
   everything on your machine. The `ollama-llama3` entry is only a pointer: you
   must install [Ollama](https://ollama.com), run `ollama pull llama3` and keep
-  Ollama running yourself - the app never installs or downloads a model. ⚠️ A **remote** model (OpenAI, OpenRouter, ...)
+  Ollama running yourself - the app never installs or downloads a model.
+  Local models have a 10-minute timeout for each request. The Stop control takes
+  effect between batches. ⚠️ A **remote** model (OpenAI, OpenRouter, ...)
   sends the sample subjects to that provider - the app warns you, and only ever
   sends subjects + stats, never message bodies.
 - **Edit** a saved model from the list (the **edit** button loads it into the

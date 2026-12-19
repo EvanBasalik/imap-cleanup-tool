@@ -500,6 +500,31 @@ class FriendlyErrorTests(unittest.TestCase):
             "ollama/llama3")
         self.assertIn("Ollama", str(e))
 
+    def test_timeout_does_not_claim_server_is_unreachable(self):
+        e = ai._friendly_llm_error(
+            Exception("litellm.Timeout: Read timed out. Timeout passed=120.0"),
+            "ollama/llama3")
+        self.assertIn("did not respond before the timeout", str(e))
+        self.assertNotIn("Could not reach", str(e))
+
+    def test_timeout_does_not_retry_without_json_mode(self):
+        from unittest.mock import Mock
+
+        model = Mock()
+        model.completion.side_effect = TimeoutError("Read timed out")
+        with self.assertRaises(TimeoutError):
+            ai._call_once(model, {"model": "ollama/llama3"})
+        self.assertEqual(model.completion.call_count, 1)
+
+    def test_json_mode_rejection_still_retries(self):
+        from unittest.mock import Mock
+
+        model = Mock()
+        model.completion.side_effect = [ValueError("unsupported response_format"),
+                                        "response"]
+        self.assertEqual(ai._call_once(model, {"model": "test"}), "response")
+        self.assertEqual(model.completion.call_count, 2)
+
     def test_evaluate_translates_auth_error(self):
         import sys
         import types
@@ -520,6 +545,27 @@ class FriendlyErrorTests(unittest.TestCase):
             self.assertIn("API key", str(cm.exception))
         finally:
             del sys.modules["litellm"]
+
+
+class ModelTimeoutTests(unittest.TestCase):
+    def test_model_timeout_defaults_and_override(self):
+        import sys
+        import types
+        from unittest.mock import patch
+
+        sender = {"sender": "x@y.com", "flagged": True}
+        fake = types.ModuleType("litellm")
+        cases = [
+            ({"model": "ollama/llama3"}, None, ai.LOCAL_LLM_TIMEOUT),
+            ({"model": "gpt-4o-mini"}, None, ai.LLM_TIMEOUT),
+            ({"model": "ollama/llama3"}, 45, 45),
+        ]
+        with patch.dict(sys.modules, {"litellm": fake}):
+            with patch.object(ai, "_evaluate_batch", return_value=({}, 0, 0)) as batch:
+                for cfg, timeout, expected in cases:
+                    with self.subTest(model=cfg["model"], timeout=timeout):
+                        ai.evaluate({"senders": [sender]}, cfg, timeout=timeout)
+                        self.assertEqual(batch.call_args.args[1]["timeout"], expected)
 
 
 class CliWeightTests(unittest.TestCase):

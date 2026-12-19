@@ -21,6 +21,7 @@ from .core import StopRequested, logger
 # hang. Small batches keep each call bounded, cancellable and loggable.
 LLM_BATCH_SIZE = 25
 LLM_TIMEOUT = 120          # seconds per LLM request
+LOCAL_LLM_TIMEOUT = 600    # local models may run on a CPU
 
 _SYSTEM = (
     "You are an email-triage assistant. The user wants to bulk-delete junk, "
@@ -127,6 +128,10 @@ def _friendly_llm_error(exc: Exception, model: str) -> RuntimeError:
     """Translate a raw litellm exception into an actionable message."""
     msg = str(exc)
     low = msg.lower()
+    if "timeout" in low or "timed out" in low or isinstance(exc, TimeoutError):
+        return RuntimeError(
+            f"The model '{model}' did not respond before the timeout. "
+            f"Check the server load or use a smaller model.")
     if ("api_key" in low or "missing credentials" in low or "no api key" in low
             or "openai_api_key" in low or "authenticationerror" in low
             or "invalid api key" in low or "incorrect api key" in low
@@ -135,8 +140,8 @@ def _friendly_llm_error(exc: Exception, model: str) -> RuntimeError:
             f"The model '{model}' needs a valid API key. Add your API key in the "
             f"AI model settings, or use a free local model (Ollama).")
     if ("connection" in low or "forcibly closed" in low or "10054" in low
-            or "refused" in low or "max retries" in low or "timed out" in low
-            or "timeout" in low or "apiconnectionerror" in low):
+            or "refused" in low or "max retries" in low
+            or "apiconnectionerror" in low):
         return RuntimeError(
             f"Could not reach the model server for '{model}'. If this is a local "
             f"Ollama model, make sure Ollama is running and the model is pulled; "
@@ -218,7 +223,10 @@ def _call_once(litellm, kwargs: dict):
     try:
         return litellm.completion(response_format={"type": "json_object"},
                                   **kwargs)
-    except Exception:  # pragma: no cover - model may not support the param
+    except Exception as exc:  # model may not support the param
+        if (isinstance(exc, TimeoutError) or "timeout" in str(exc).lower()
+                or "timed out" in str(exc).lower()):
+            raise
         return litellm.completion(**kwargs)
 
 
@@ -253,7 +261,7 @@ def _batch_cost(model_cfg: dict, pt: int, ct: int):
 
 def evaluate(report: dict, model_cfg: dict, max_retries: int = 3,
              batch_size: int = LLM_BATCH_SIZE, should_stop=None,
-             timeout: int = LLM_TIMEOUT, record_cost=None,
+             timeout: int | None = None, record_cost=None,
              known_spam: set | None = None) -> dict:
     """Ask the LLM which flagged senders to delete, in batches.
 
@@ -275,6 +283,8 @@ def evaluate(report: dict, model_cfg: dict, max_retries: int = 3,
         raise RuntimeError("AI features need the [ai] extra: "
                            "pip install \"imap-cleanup-tool[ai]\"") from exc
 
+    if timeout is None:
+        timeout = LOCAL_LLM_TIMEOUT if _is_local_model(model_cfg) else LLM_TIMEOUT
     base_kwargs = {"model": model_cfg["model"], "temperature": 0,
                    "timeout": timeout}
     if model_cfg.get("api_key"):

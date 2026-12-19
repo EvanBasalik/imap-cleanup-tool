@@ -102,7 +102,8 @@ def check_model_ready(model_cfg: dict) -> None:
             raise RuntimeError(
                 f"Cannot reach the local Ollama server at {base}. Make sure "
                 f"Ollama is running (run 'ollama serve' in a terminal) and the "
-                f"model is installed (e.g. 'ollama pull {pulled}'), then retry."
+                f"model is installed (e.g. 'ollama pull {pulled}'), then retry. "
+                f"In the web UI, pick the model again to open the Ollama setup."
             ) from None
         return
     # Cloud model: needs an API key, from the model settings or a known env var.

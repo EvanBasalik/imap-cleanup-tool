@@ -36,8 +36,8 @@ from datetime import date as Date, datetime
 from pathlib import Path
 from typing import Any
 
-from . import (__version__, ai, core, llm, notifications, oauth, profiles,
-               scheduler, spamstore)
+from . import (__version__, ai, core, llm, notifications, oauth, ollama_setup,
+               profiles, scheduler, spamstore)
 from .rules import RuleError, compile_search, node_from_dict
 from .targets import parse_targets_text
 
@@ -465,6 +465,16 @@ def create_app():
         folders: list[str] = Field(default_factory=list)   # spam-flag scope
         skip_done: bool = False   # spam-unsubscribe: skip already-unsubscribed ones
         oneclick_only: bool = False   # spam-unsubscribe: send only the RFC 8058 POST
+
+    class OllamaIn(BaseModel):
+        model: str = Field(default="", max_length=200)
+        api_base: str = Field(default="", max_length=300)
+
+    class SpamRecountIn(BaseModel):
+        sid: str
+        folders: list[str] = Field(default_factory=list, max_length=50)
+        offset: int = Field(default=0, ge=0)
+        limit: int = Field(default=50, ge=1, le=200)
 
     class TargetsIn(BaseModel):
         text: str = Field(default="", max_length=2_000_000)
@@ -1130,6 +1140,38 @@ def create_app():
     @app.get("/api/llm-models")
     def get_llm_models() -> dict[str, Any]:
         return {"models": llm.list_models()}
+
+    @app.get("/api/ollama/status")
+    def ollama_status(model: str = "", api_base: str = "") -> dict[str, Any]:
+        return ollama_setup.status(model, api_base)
+
+    @app.post("/api/ollama/install")
+    def ollama_install() -> dict[str, Any]:
+        try:
+            return ollama_setup.start_install()
+        except RuntimeError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/ollama/start")
+    def ollama_start(body: OllamaIn) -> dict[str, Any]:
+        try:
+            return ollama_setup.start_server(body.api_base)
+        except (RuntimeError, OSError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/ollama/pull")
+    def ollama_pull(body: OllamaIn) -> dict[str, Any]:
+        try:
+            return ollama_setup.start_pull(body.model, body.api_base)
+        except RuntimeError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.get("/api/ollama/job/{job_id}")
+    def ollama_job(job_id: str) -> dict[str, Any]:
+        job = ollama_setup.get_job(job_id)
+        if not job:
+            raise HTTPException(404, "No such Ollama job.")
+        return job
 
     @app.post("/api/llm-models")
     def save_llm_model(body: LLMModelIn) -> dict[str, Any]:
@@ -1935,6 +1977,40 @@ def create_app():
         """All spam addresses for the account (used by 'select all' bulk ops)."""
         user = _spam_account(body.sid, body.account)
         return {"addresses": spamstore.all_addresses(user)}
+
+    @app.post("/api/spam-recount")
+    def spam_recount(body: SpamRecountIn) -> dict[str, Any]:
+        """Refresh the saved message counts from the live mailbox, one chunk per call.
+
+        Needs a live session. Searches the given folders read-only. The client
+        calls again with ``offset=next`` until ``next`` is ``None``.
+        """
+        sess = _session(body.sid)
+        if sess.run and sess.run.status == "running":
+            raise HTTPException(409, "An operation is already running.")
+        addrs = sorted(spamstore.all_addresses(sess.user))
+        chunk = addrs[body.offset:body.offset + body.limit]
+        folders = body.folders or ["INBOX"]
+        counts = {a: [0, 0] for a in chunk}
+        skipped: list[str] = []
+        with sess.lock:
+            try:
+                for folder in folders:
+                    got = core.count_from_senders(sess.conn, folder, chunk)
+                    if got is None:
+                        skipped.append(folder)
+                        continue
+                    for addr, (total, unread) in got.items():
+                        counts[addr][0] += total
+                        counts[addr][1] += unread
+            except (OSError, core.imaplib.IMAP4.error) as exc:
+                raise HTTPException(400, f"Count refresh failed: {exc}") from exc
+        spamstore.update_counts(sess.user, {a: tuple(v) for a, v in counts.items()})
+        end = body.offset + len(chunk)
+        return {"done": end, "total": len(addrs),
+                "next": end if end < len(addrs) else None,
+                "with_mail": sum(1 for v in counts.values() if v[0]),
+                "skipped_folders": skipped, "folders": folders}
 
     @app.post("/api/spam-flag")
     def spam_flag(body: SpamActionIn) -> dict[str, Any]:

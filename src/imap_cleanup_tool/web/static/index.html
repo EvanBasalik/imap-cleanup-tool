@@ -943,6 +943,7 @@ tailwind.config = { theme: { extend: {
     <div class="flex items-center gap-2 flex-wrap mb-3">
       <label class="flex items-center gap-1.5 text-xs text-muted"><input id="spamSelectAll" type="checkbox"> Select all (this page)</label>
       <button id="spamSelectAllAcct" type="button" class="text-xs text-brand-light hover:underline">select all <span id="spamTotalCount"></span></button>
+      <button id="spamRecount" type="button" class="text-xs text-brand-light hover:underline" title="Searches the folders selected in the Cleanup tab for mail from each saved sender, and updates the Messages and Unread counts. Needs a live connection. Read-only.">refresh counts</button>
       <span class="flex-1"></span>
       <button id="spamFlag" class="px-3 py-1.5 rounded-lg border border-brand/60 bg-panel2 text-cream hover:border-brand text-sm flex items-center gap-1.5" disabled><span id="spamFlagLabel">Flag senders as spam</span>
         <span class="tip"><span class="ic">i</span><span class="bub">Reports the selected senders to the mail server: it scans the <b>folders selected in the Cleanup tab</b>, finds their mail and moves it to the Junk/Spam folder so the server routes their <b>future</b> mail to spam. A popup lets you either move one message and <b>delete</b> the rest (like Run), or just <b>move</b> all their mail to Spam.</span></span>
@@ -1007,6 +1008,24 @@ tailwind.config = { theme: { extend: {
     </div>
     <div id="costTotal" class="text-sm mb-2 text-cream"></div>
     <pre id="costBody" class="console text-[12px] bg-ink border border-line rounded-lg p-3 overflow-auto whitespace-pre-wrap text-[#c4c8d4] flex-1"></pre>
+  </div>
+</div>
+
+<!-- Ollama install / configure flow (opens when a local model is picked but Ollama is not ready) -->
+<div id="ollamaModal" class="hidden fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
+  <div class="bg-panel border border-line rounded-xl p-5 w-full max-w-xl flex flex-col" style="max-height:85vh">
+    <div class="flex items-center justify-between mb-2">
+      <h3 class="font-display font-semibold text-brand-light">Set up Ollama - <span id="ollamaModelName"></span></h3>
+      <button id="ollamaClose" class="text-xs text-muted hover:text-cream">close</button>
+    </div>
+    <p class="text-xs text-muted mb-3">The selected model runs on a local Ollama server. Do the steps below. Each step starts only when you click it.</p>
+    <div id="ollamaSteps" class="space-y-2 text-sm"></div>
+    <pre id="ollamaLog" class="hidden console text-[12px] bg-ink border border-line rounded-lg p-2 mt-3 overflow-auto whitespace-pre-wrap text-[#c4c8d4]" style="max-height:160px"></pre>
+    <div id="ollamaMsg" class="text-xs mt-2"></div>
+    <div class="flex justify-end gap-2 mt-3">
+      <button id="ollamaRecheck" type="button" class="rounded-lg border border-line text-muted hover:text-cream text-xs px-3 py-1.5">Check again</button>
+      <button id="ollamaContinue" type="button" class="bg-brand hover:bg-brand-light text-ink font-semibold rounded-lg text-xs px-3 py-1.5 disabled:opacity-40" disabled>Continue</button>
+    </div>
   </div>
 </div>
 
@@ -1982,7 +2001,7 @@ function switchTab(name){
   if(name==='report'){ loadAiReports(); }
   if(name==='llm'){ loadLLMModels(); }
   if(name==='notifications'){ loadSmtp(); }
-  if(name==='spam'){ spamState.offset=0; loadSpam(); }
+  if(name==='spam'){ spamState.offset=0; loadSpam(); maybeAutoRecount(); }
   closeDrawer();
 }
 document.querySelectorAll('.tab,.navitem').forEach(t=>{ if(t.dataset.tab) t.onclick=()=>switchTab(t.dataset.tab); });
@@ -2027,7 +2046,7 @@ $('aiCleanup').onchange=refreshConditional;
 if($('dryRun')) $('dryRun').onchange=updateDryRun;
 if($('modeToggle')) $('modeToggle').onclick=()=>{ if($('aiCleanup').disabled) return; $('aiCleanup').checked=!$('aiCleanup').checked; refreshConditional(); };
 $('aiThreshold').oninput=()=>{ $('thrVal').textContent=parseFloat($('aiThreshold').value).toFixed(1); updateJobSummary(); };
-$('aiModel').onchange=()=>{ updateAiSecret(); updateJobSummary(); };
+$('aiModel').onchange=()=>{ updateAiSecret(); updateJobSummary(); ensureOllamaReady(selectedAiModelCfg()); };
 if($('aiSample')) $('aiSample').addEventListener('input', updateJobSummary);
 for(const id of ['aiMaxMessages','aiCycleSize','aiResumeDownloads','aiStartDate','aiEndDate']) $(id).addEventListener('input', updateJobSummary);
 // AI report-mode checkboxes: keep the Skip LLM -> Report only invariant and refresh state.
@@ -2133,6 +2152,88 @@ function updateAiSecret(){
   if($('aiSecretRow')) $('aiSecretRow').classList.toggle('hidden', !(m && m.encrypted));
 }
 if($('aiSecretEye')) $('aiSecretEye').onclick=()=>{ const i=$('aiSecret'); i.type=i.type==='password'?'text':'password'; $('aiSecretEye').textContent=i.type==='password'?'show':'hide'; };
+// ---- Ollama install / configure flow ----
+function isOllamaModel(m){ return !!m && /^ollama(_chat)?\//i.test(m.model||''); }
+function selectedAiModelCfg(){ return (typeof LLM_MODELS!=='undefined'?LLM_MODELS:[]).find(x=>x.name===($('aiModel').value||'')); }
+async function ollamaStatus(model, apiBase){
+  const r=await fetch('/api/ollama/status?model='+encodeURIComponent(model||'')+'&api_base='+encodeURIComponent(apiBase||''));
+  const d=await r.json().catch(()=>({})); if(!r.ok) throw new Error(errText(d,r.status)); return d;
+}
+function ollamaReady(st){ return st && st.running && st.model_present; }
+const ollamaFlow={model:'', base:'', st:null, resolve:null, busy:false};
+function ollamaLog(lines){ const el=$('ollamaLog'); if(!lines||!lines.length){ return; } el.classList.remove('hidden'); el.textContent=lines.join('\n'); el.scrollTop=el.scrollHeight; }
+function ollamaSay(text, cls){ $('ollamaMsg').textContent=text||''; $('ollamaMsg').className='text-xs mt-2 '+(cls||'text-muted'); }
+function renderOllama(){
+  const st=ollamaFlow.st||{}; const busy=ollamaFlow.busy;
+  const ok=t=>'<span class="text-ok">✓</span> '+t;
+  const btn=(id,label,dis)=>'<button id="'+id+'" type="button" class="ml-2 px-2 py-1 rounded-lg border border-brand/60 bg-panel2 text-cream hover:border-brand text-xs"'+(dis||busy?' disabled':'')+'>'+label+'</button>';
+  const rows=[];
+  if(st.installed) rows.push(ok('Ollama is installed'+(st.binary?' <span class="text-muted text-xs">('+escapeHtml(st.binary)+')</span>':'')+'.'));
+  else if(!st.local) rows.push('1. Ollama does not answer at <code>'+escapeHtml(st.base||'')+'</code>. That server is not on this computer, so install and start Ollama there.');
+  else rows.push('1. Install Ollama.'+(st.can_install?btn('ollamaInstall','Install with '+escapeHtml(st.install_tool)):'')
+    +' <a class="text-brand-light hover:underline text-xs ml-2" href="'+escapeHtml(st.download_url||'https://ollama.com/download')+'" target="_blank" rel="noopener">download page ↗</a>'
+    +(st.manual_command?'<div class="text-xs text-muted mt-1">Or run: <code>'+escapeHtml(st.manual_command)+'</code></div>':''));
+  if(st.running) rows.push(ok('The server answers at <code>'+escapeHtml(st.base||'')+'</code>.'));
+  else rows.push('2. Start the Ollama server.'+(st.local?btn('ollamaStart','Start Ollama',!st.installed):' <span class="text-xs text-muted">(start it on that computer)</span>'));
+  if(st.model_present) rows.push(ok('The model <code>'+escapeHtml(st.model||'')+'</code> is downloaded.'));
+  else rows.push('3. Download the model <code>'+escapeHtml(st.model||'')+'</code>.'+btn('ollamaPull','Download model',!st.running)
+    +(st.models&&st.models.length?'<div class="text-xs text-muted mt-1">Already downloaded: '+st.models.map(escapeHtml).join(', ')+'</div>':''));
+  $('ollamaSteps').innerHTML=rows.map(r=>'<div class="bg-panel2 border border-line rounded-lg px-3 py-2">'+r+'</div>').join('');
+  $('ollamaContinue').disabled=!ollamaReady(st)||busy;
+  if($('ollamaInstall')) $('ollamaInstall').onclick=()=>ollamaRunJob('/api/ollama/install',{},'Installing Ollama …');
+  if($('ollamaStart')) $('ollamaStart').onclick=ollamaStart;
+  if($('ollamaPull')) $('ollamaPull').onclick=()=>ollamaRunJob('/api/ollama/pull',{model:ollamaFlow.model, api_base:ollamaFlow.base},'Downloading the model …');
+}
+async function ollamaRecheck(){
+  try{ ollamaFlow.st=await ollamaStatus(ollamaFlow.model, ollamaFlow.base); }
+  catch(e){ ollamaSay('Check failed: '+e.message,'text-danger'); }
+  renderOllama();
+  if(ollamaReady(ollamaFlow.st)) ollamaSay('Ollama is ready. Click Continue.','text-ok');
+  return ollamaFlow.st;
+}
+async function ollamaStart(){
+  ollamaFlow.busy=true; renderOllama(); ollamaSay('Starting Ollama …');
+  try{ await api('/api/ollama/start',{api_base:ollamaFlow.base}); ollamaSay('Ollama started.','text-ok'); }
+  catch(e){ ollamaSay('Start failed: '+e.message,'text-danger'); }
+  ollamaFlow.busy=false; await ollamaRecheck();
+}
+async function ollamaRunJob(url, body, label){
+  ollamaFlow.busy=true; renderOllama(); ollamaSay(label);
+  try{
+    let job=await api(url, body);
+    while(job.status==='running'){
+      await new Promise(r=>setTimeout(r,1000));
+      if($('ollamaModal').classList.contains('hidden')) break;
+      job=await (await fetch('/api/ollama/job/'+job.id)).json();
+      ollamaLog(job.lines); ollamaSay(label+(job.progress!=null?' '+job.progress+'%':''));
+    }
+    if(job.status==='error') ollamaSay('Failed: '+job.error,'text-danger');
+    else if(job.status==='done') ollamaSay('Done.','text-ok');
+    if(job.kind==='install' && job.status==='done'){ ollamaFlow.busy=false; await ollamaRecheck(); if(ollamaFlow.st&&!ollamaFlow.st.running) await ollamaStart(); return; }
+  }catch(e){ ollamaSay('Failed: '+e.message,'text-danger'); }
+  ollamaFlow.busy=false; await ollamaRecheck();
+}
+function closeOllama(result){
+  $('ollamaModal').classList.add('hidden');
+  const res=ollamaFlow.resolve; ollamaFlow.resolve=null; if(res) res(result);
+}
+// Returns true when the Ollama server answers and has the model. Otherwise it
+// opens the setup flow and resolves when the user clicks Continue (true) or closes it (false).
+async function ensureOllamaReady(modelCfg){
+  if(!isOllamaModel(modelCfg)) return true;
+  let st;
+  try{ st=await ollamaStatus(modelCfg.model, modelCfg.api_base); }catch(e){ return true; }
+  if(ollamaReady(st)) return true;
+  if(ollamaFlow.resolve) closeOllama(false);
+  Object.assign(ollamaFlow,{model:modelCfg.model, base:modelCfg.api_base||'', st, busy:false});
+  $('ollamaModelName').textContent=modelCfg.model; $('ollamaLog').classList.add('hidden'); $('ollamaLog').textContent='';
+  ollamaSay(!st.installed?'Ollama is not installed on this computer.':!st.running?'Ollama is installed, but the server does not run.':'The model is not downloaded yet.','text-warn');
+  renderOllama(); $('ollamaModal').classList.remove('hidden');
+  return new Promise(res=>{ ollamaFlow.resolve=res; });
+}
+$('ollamaClose').onclick=()=>closeOllama(false);
+$('ollamaContinue').onclick=()=>closeOllama(true);
+$('ollamaRecheck').onclick=ollamaRecheck;
 // Note: the "Enable local cache" flag just controls whether this run reads/writes
 // the cache. When OFF, an existing cache is simply left untouched (it self-heals
 // when re-enabled - only missing UIDs are fetched), so there is nothing to delete
@@ -2365,6 +2466,7 @@ if($('llmType')) $('llmType').onchange=()=>{
   if(local){ if(!$('llmModel').value.startsWith('ollama/')) $('llmModel').value='ollama/llama3'; if(!$('llmApiBase').value) $('llmApiBase').value='http://localhost:11434'; }
   else if($('llmModel').value.startsWith('ollama/')) $('llmModel').value='gpt-4o-mini';
   populateLlmPresets();
+  if(local) ensureOllamaReady({model:$('llmModel').value, api_base:$('llmApiBase').value});
 };
 if($('llmKeyToggle')) $('llmKeyToggle').onclick=()=>{ const k=$('llmKey'); k.type=k.type==='password'?'text':'password'; $('llmKeyToggle').textContent=k.type==='password'?'show':'hide'; };
 if($('llmEncrypt')) $('llmEncrypt').onchange=()=>{ $('llmSecretRow').classList.toggle('hidden', !$('llmEncrypt').checked); if($('llmEncrypt').checked) evalLlmPw(); updateLlmSaveBtn(); };
@@ -2384,8 +2486,10 @@ if($('btnSaveLLM')) $('btnSaveLLM').onclick=async()=>{
     // offer to keep a custom model id as a reusable preset (same popup as the edit toggle)
     await offerSavePreset(($('llmModel').value||'').trim());
     await api('/api/llm-models',{ name:$('llmName').value, model:$('llmModel').value, api_key:$('llmKey').value, api_base:$('llmApiBase').value, encrypt:$('llmEncrypt').checked, secret:$('llmSecret').value, track_costs:$('llmTrack').checked, cost_input:parseFloat($('llmCostIn').value)||0, cost_output:parseFloat($('llmCostOut').value)||0, update_key });
+    const savedCfg={model:$('llmModel').value, api_base:$('llmApiBase').value};
     const wasEditing=editing; resetLLMForm();
     $('llmMsg').textContent=wasEditing?'Updated.':'Saved.'; $('llmMsg').className='text-[11px] mt-2 text-ok'; loadLLMModels();
+    ensureOllamaReady(savedCfg);
   }catch(e){ $('llmMsg').textContent='Error: '+e.message; $('llmMsg').className='text-[11px] mt-2 text-danger'; }
 };
 async function openCostLog(name){
@@ -2874,6 +2978,36 @@ if($('spamAddDomains')) $('spamAddDomains').onclick=()=>{
   spamMsg('Added '+fresh.length+' domain(s) to the target list'+(skipped?(' ('+skipped+' already there)'):'')+'. See What to match on the Cleanup tab.','text-ok');
 };
 if($('spamSelectAll')) $('spamSelectAll').onchange=(e)=>{ document.querySelectorAll('#spamBody input[type=checkbox]').forEach(cb=>{ cb.checked=e.target.checked; const a=cb.dataset.addr; if(e.target.checked) spamState.sel.add(a); else spamState.sel.delete(a); }); updateSpamSel(); };
+// Refresh saved message counts from the live mailbox (needs a connection).
+const recount={running:false, stop:false, doneForSid:null};
+async function spamRecount(auto){
+  if(recount.running){ recount.stop=true; return; }
+  if(!SID){ if(!auto) spamMsg('Connect first to refresh the counts.','text-warn'); return; }
+  const sid=SID, folders=(selectedFolders.length?selectedFolders:['INBOX']);
+  recount.running=true; recount.stop=false; recount.doneForSid=sid;
+  const btn=$('spamRecount'); if(btn) btn.textContent='stop count refresh';
+  let offset=0, total=0, withMail=0, stopped=false, skipped=new Set();
+  try{
+    while(offset!==null){
+      if(recount.stop || SID!==sid){ stopped=true; break; }
+      const r=await api('/api/spam-recount',{sid,folders,offset,limit:50});
+      total=r.total; withMail+=r.with_mail; (r.skipped_folders||[]).forEach(f=>skipped.add(f));
+      spamMsg('Refreshing counts in '+folders.join(', ')+': '+r.done+' of '+total+' senders.','text-muted');
+      offset=r.next;
+    }
+    let msg=stopped?'Count refresh stopped.':('Counts refreshed: '+withMail+' of '+total+' senders still have mail in '+folders.join(', ')+'.');
+    if(skipped.size) msg+=' Could not open: '+[...skipped].join(', ')+'.';
+    spamMsg(msg, skipped.size?'text-warn':'text-ok');
+  }catch(e){
+    if(/already running/i.test(e.message)) recount.doneForSid=null;
+    if(!auto || !/already running/i.test(e.message)) spamMsg('Count refresh: '+e.message,'text-warn');
+  }finally{
+    recount.running=false; if(btn) btn.textContent='refresh counts';
+    loadSpam();
+  }
+}
+function maybeAutoRecount(){ if(SID && recount.doneForSid!==SID && !recount.running) spamRecount(true); }
+if($('spamRecount')) $('spamRecount').onclick=()=>spamRecount(false);
 if($('spamSelectAllAcct')) $('spamSelectAllAcct').onclick=async()=>{ try{ const r=await api('/api/spam-select-all',{sid:SID,account:spamAcct(),addresses:[]}); (r.addresses||[]).forEach(a=>spamState.sel.add(a)); spamMsg('Selected all '+spamState.sel.size+' address(es) across pages.','text-muted'); loadSpam(); }catch(e){ spamMsg('Error: '+e.message,'text-danger'); } };
 if($('spamPrev')) $('spamPrev').onclick=()=>{ spamState.offset=Math.max(0, spamState.offset-spamState.limit); loadSpam(); };
 if($('spamNext')) $('spamNext').onclick=()=>{ spamState.offset+=spamState.limit; loadSpam(); };
@@ -3238,11 +3372,13 @@ $('btnRun').onclick=async ()=>{
         ap.model=''; ap.skip_llm=true;   // proceed heuristic-only on purpose
       }
       if(!(await ensureSmtpNotifySecret())){ log('Report cancelled.'); return; } ap.notify_secret=smtpNotifySecret;
+      if(ap.model && !ap.skip_llm && !(await ensureOllamaReady(selectedAiModelCfg()))){ log('Report cancelled: Ollama is not ready.'); return; }
       log('Building AI report'+(ap.model?'':' (heuristic only)')+' on: '+ap.folders.join(', ')+' …');
       startJob('/api/ai-report', ap); return;
     }
     // Real AI run (deletes the confirmed senders).
     if(!ap.model){ toastErr('Choose a model in the AI panel, or tick Report only + Skip LLM for a heuristic report.'); return; }
+    if(!(await ensureOllamaReady(selectedAiModelCfg()))){ log('Run cancelled: Ollama is not ready.'); return; }
     if(!ap.dry_run && !(await confirmRunRecap())) return;
     if(!(await ensureSmtpNotifySecret())){ log('Run cancelled.'); return; } ap.notify_secret=smtpNotifySecret;
     log((ap.dry_run?'[DRY-RUN] ':'')+'AI Cleanup on: '+ap.folders.join(', ')+' …'); startJob('/api/ai-run', ap, !ap.dry_run); return;

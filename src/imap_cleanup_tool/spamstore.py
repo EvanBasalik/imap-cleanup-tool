@@ -284,6 +284,30 @@ def all_addresses(account: str) -> list:
     return [r["address"] for r in rows]
 
 
+def update_counts(account: str, counts: dict) -> int:
+    """Set the live message counts: ``{address: (messages, unread)}``.
+
+    The unread ratio follows the new numbers. Returns the number of rows changed.
+    """
+    account = (account or "").strip().lower()
+    rows = []
+    for addr, (messages, unread) in (counts or {}).items():
+        messages, unread = int(messages), int(unread)
+        ratio = (unread / messages) if messages else None
+        rows.append((messages, unread, ratio, account, (addr or "").strip().lower()))
+    if not account or not rows:
+        return 0
+    conn = _connect()
+    try:
+        cur = conn.executemany(
+            "UPDATE spam SET messages=?, unread=?, unread_ratio=?"
+            " WHERE account=? AND address=?", rows)
+        conn.commit()
+        return cur.rowcount
+    finally:
+        conn.close()
+
+
 def count(account: str) -> int:
     """How many spam addresses are saved for an account."""
     account = (account or "").strip().lower()

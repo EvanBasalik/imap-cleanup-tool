@@ -318,6 +318,19 @@ land in your shell history.
 >   responsibility** - see [ollama.com](https://ollama.com). The app only connects
 >   to it.
 >
+>   **Set up Ollama from the app.** When you pick a local model and Ollama is not
+>   ready, the web UI opens a **Set up Ollama** window. It shows three steps, and
+>   each step starts only when you click its button:
+>
+>   1. **Install** - uses `winget` on Windows or Homebrew on macOS. On Linux, the
+>      window shows the install command and the download link.
+>   2. **Start** - runs `ollama serve` in the background. This step works only for
+>      a server on this computer.
+>   3. **Download model** - pulls the selected model and shows the progress.
+>
+>   The window opens when you pick the model in the AI panel, when you save a
+>   local model in the LLM tab, and before an AI run.
+>
 > Everything else - sender/domain lists, rules, the local heuristic report, move,
 > delete, unsubscribe - works **without any AI**. If a cloud model has no API key,
 > or the local Ollama server is not running, the app tells you before it scans your
@@ -1273,6 +1286,10 @@ reason + confidence) when a model was used.
   any **column header to sort** the whole list (score, msgs, unread, msgs/week,
   signals, verdict); pagination is kept.
 - **Select** rows (or *select all* across pages) for **bulk** actions.
+- **Refresh counts** - searches the **folders selected in the Cleanup tab** (INBOX
+  if none) for mail from each saved sender, and updates the message and unread
+  counts. It is read-only. It needs a live connection. The app runs it one time
+  for each connection when you open the tab. Click it again to stop it.
 - **Remove from list** - drops them from this list only (does not touch the
   mailbox).
 - **Add domains to target list** - adds the domain of each selected sender to the

@@ -748,6 +748,32 @@ def move_uids(conn: imaplib.IMAP4_SSL, uids: list[bytes], dest: str,
     return processed
 
 
+def count_from_senders(conn: imaplib.IMAP4_SSL, folder: str,
+                       addresses) -> dict[str, tuple[int, int]] | None:
+    """Count each sender's messages and unread messages in ``folder``.
+
+    Opens the folder read-only, so it never changes a flag. Searches for unread
+    mail only when the sender still has mail. Returns ``None`` if the folder
+    cannot be opened.
+    """
+    status, _ = conn.select(_quote_mailbox(folder), readonly=True)
+    if status != "OK":
+        logger.warning("Cannot open %r - skipping the count.", folder)
+        return None
+    out: dict[str, tuple[int, int]] = {}
+    for addr in addresses:
+        if not addr:
+            continue
+        status, data = _search_from(conn, addr)
+        total = len(data[0].split()) if status == "OK" and data and data[0] else 0
+        unread = 0
+        if total:
+            status, data = _search_from(conn, addr, ("UNSEEN",))
+            unread = len(data[0].split()) if status == "OK" and data and data[0] else 0
+        out[addr] = (total, unread)
+    return out
+
+
 def flag_senders_as_spam(conn: imaplib.IMAP4_SSL, folder: str,
                          addresses: set[str], junk: str,
                          per_sender: int | None = 1, *,

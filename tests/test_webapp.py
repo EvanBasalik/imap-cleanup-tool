@@ -361,6 +361,43 @@ class WebApiTests(unittest.TestCase):
         finally:
             webapp._SESSIONS.pop(sid, None)
 
+    def test_ollama_routes_report_status_and_errors(self):
+        from imap_cleanup_tool import ollama_setup
+        with mock.patch.object(ollama_setup, "status", return_value={"running": False}) as st:
+            r = self.client.get("/api/ollama/status?model=ollama/llama3&api_base=")
+        self.assertEqual(r.json(), {"running": False})
+        self.assertEqual(st.call_args.args, ("ollama/llama3", ""))
+        with mock.patch.object(ollama_setup, "start_pull",
+                               side_effect=RuntimeError("Start it first")):
+            r = self.client.post("/api/ollama/pull", json={"model": "ollama/llama3"})
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(self.client.get("/api/ollama/job/nope").status_code, 404)
+
+    def test_spam_recount_needs_live_session_and_sums_folders(self):
+        from imap_cleanup_tool import core, spamstore, webapp
+        r = self.client.post("/api/spam-recount", json={"sid": "nope"})
+        self.assertEqual(r.status_code, 440)
+        sid = "sid-recount"
+        webapp._SESSIONS[sid] = webapp.Session(sid, None, "imap.x.com", 993, "U@x.com")
+        per_folder = {"INBOX": {"a@x.com": (2, 1), "b@x.com": (0, 0)},
+                      "Junk": {"a@x.com": (1, 0), "b@x.com": (0, 0)}}
+        try:
+            with mock.patch.object(spamstore, "all_addresses",
+                                   return_value=["b@x.com", "a@x.com", "c@x.com"]), \
+                    mock.patch.object(core, "count_from_senders",
+                                      side_effect=lambda c, f, a: {x: per_folder[f][x] for x in a}) as cnt, \
+                    mock.patch.object(spamstore, "update_counts") as upd:
+                r = self.client.post("/api/spam-recount", json={
+                    "sid": sid, "folders": ["INBOX", "Junk"], "limit": 2})
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.json()["next"], 2)
+            self.assertEqual(r.json()["with_mail"], 1)
+            self.assertEqual(cnt.call_count, 2)
+            self.assertEqual(upd.call_args.args[1],
+                             {"a@x.com": (3, 1), "b@x.com": (0, 0)})
+        finally:
+            webapp._SESSIONS.pop(sid, None)
+
     def test_ai_run_passes_scanned_uids_to_delete_and_spam(self):
         from imap_cleanup_tool import ai, core, spamstore, webapp
         sid = "sid-ai-actions"

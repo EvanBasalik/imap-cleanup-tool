@@ -185,6 +185,8 @@ FIELD_OPERATORS = {
 # --------------------------------------------------------------------------- #
 _SESSIONS: dict[str, "Session"] = {}
 _RUN_BY_THREAD: dict[int, "RunState"] = {}
+# Progress of the bulk unsubscribe for each session, for the UI status line.
+_UNSUB_PROGRESS: dict[str, dict] = {}
 
 # In-flight OAuth device-code sign-ins, keyed by flow id. Each record holds the
 # device code, a background poll thread's status, and (when done) the token. The
@@ -1771,6 +1773,14 @@ def create_app():
             skipped = before - len(targets)
         smtp_ok = notifications.has_active_profile()
         done, manual, failed = [], [], []
+        progress = {"active": True, "total": len(targets), "index": 0,
+                    "address": "", "step": "Starting", "started": time.time(),
+                    "auto": 0, "manual": 0, "failed": 0}
+        _UNSUB_PROGRESS[sess.sid] = progress
+
+        def step(text: str) -> None:
+            progress.update(step=text, auto=len(done), manual=len(manual),
+                            failed=len(failed))
         # Send all the mailto unsubscribes over ONE reused SMTP connection (gentler
         # on provider rate limits than connect+login per message), with retry on
         # transient errors. If the server starts throttling we stop emailing and
@@ -1778,8 +1788,10 @@ def create_app():
         sender = None
         sender_err = ""        # set once if opening the SMTP connection fails
         rate_limited = False
-        for t in targets:
+        for index, t in enumerate(targets, 1):
             addr = t["address"]
+            progress.update(index=index, address=addr)
+            step("Checking the unsubscribe method")
             done_it = False
             reason = ""
             # 1) prefer the mailto path (most senders identify you by the To token)
@@ -1795,6 +1807,7 @@ def create_app():
                     reason = sender_err
                 else:
                     if sender is None:
+                        step("Connecting to the SMTP server")
                         try:
                             sender = notifications.open_active_sender()
                         except notifications.NotifyError as exc:
@@ -1803,6 +1816,7 @@ def create_app():
                     if sender is not None and not reason:
                         try:
                             to, subj, bod = unsub.parse_mailto(t["mailto"])
+                            step("Sending the unsubscribe email")
                             sender.send(to, subj, bod)
                             done.append(addr)
                             spamstore.mark_unsubscribed(sess.user, addr, "email",
@@ -1817,6 +1831,8 @@ def create_app():
             # 2) no mailto, or the email send errored: use the https link if any
             #    (RFC 8058 one-click if advertised, else a manual confirmation page)
             if not done_it and t["http"]:
+                if t["oneclick"]:
+                    step("Sending the one-click request")
                 if t["oneclick"] and unsub.http_one_click(t["http"]):
                     done.append(addr)
                     spamstore.mark_unsubscribed(
@@ -1832,6 +1848,8 @@ def create_app():
                                "url": t["http"] or ""})
         if sender is not None:
             sender.close()
+        step("Done")
+        progress["active"] = False
         if rate_limited:
             core.logger.warning("Unsubscribe: the SMTP server started rate-limiting; "
                                 "stopped sending and reported the rest as pending.")
@@ -1842,6 +1860,15 @@ def create_app():
                 "skipped": skipped, "requested": len(body.addresses or []),
                 "with_method": len(targets) + skipped,
                 "rate_limited": rate_limited}
+
+    @app.get("/api/spam-unsubscribe-progress/{sid}")
+    def spam_unsubscribe_progress(sid: str) -> dict[str, Any]:
+        """Progress of the current bulk unsubscribe, for the UI status line."""
+        _session(sid)
+        progress = dict(_UNSUB_PROGRESS.get(sid) or {"active": False})
+        if "started" in progress:
+            progress["elapsed"] = int(time.time() - progress.pop("started"))
+        return progress
 
     @app.post("/api/spam-unsub-precheck")
     def spam_unsub_precheck(body: SpamActionIn) -> dict[str, Any]:

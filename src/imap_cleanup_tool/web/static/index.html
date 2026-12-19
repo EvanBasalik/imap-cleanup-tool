@@ -899,8 +899,6 @@ tailwind.config = { theme: { extend: {
       <label class="flex items-center gap-1 text-xs text-muted"><input id="unsubBrowserControl" type="checkbox">Browser control (Playwright)</label>
       <label class="flex items-center gap-1 text-xs text-muted"><input id="unsubAutoSubmit" type="checkbox" disabled>Submit the unsubscribe form automatically</label>
       <label class="flex items-center gap-1 text-xs text-muted" title="Uses the local (Ollama) model selected on the Cleanup tab. It chooses only among allowed unsubscribe controls."><input id="unsubAiHelp" type="checkbox" disabled>Use the local AI model for unclear pages</label>
-      <label class="flex items-center gap-1.5 text-xs text-muted"><input id="spamSelectAll" type="checkbox"> Select all (this page)</label>
-      <button id="spamSelectAllAcct" type="button" class="text-xs text-brand-light hover:underline">select all <span id="spamTotalCount"></span></button>
       <span class="flex-1"></span>
       <button id="spamFlag" class="px-3 py-1.5 rounded-lg border border-brand/60 bg-panel2 text-cream hover:border-brand text-sm flex items-center gap-1.5" disabled><span id="spamFlagLabel">Flag senders as spam</span>
         <span class="tip"><span class="ic">i</span><span class="bub">Reports the selected senders to the mail server: it scans the <b>folders selected in the Cleanup tab</b>, finds their mail and moves it to the Junk/Spam folder so the server routes their <b>future</b> mail to spam. A popup lets you either move one message and <b>delete</b> the rest (like Run), or just <b>move</b> all their mail to Spam.</span></span>
@@ -914,6 +912,10 @@ tailwind.config = { theme: { extend: {
     <p class="text-xs text-muted mb-3">Browser control opens unsubscribe links in a separate window. Auto-submit needs its own checkbox.
       Auto-submit handles confirm pages, "unsubscribe from all" options, and up to 5 steps. Login pages, CAPTCHA, and unclear forms need manual action.
       The app marks a sender as unsubscribed only when the page shows a confirmation.</p>
+    <div class="flex items-center gap-2 flex-wrap mb-1">
+      <label class="flex items-center gap-1.5 text-xs text-muted"><input id="spamSelectAll" type="checkbox"> Select all (this page)</label>
+      <button id="spamSelectAllAcct" type="button" class="text-xs text-brand-light hover:underline">select all <span id="spamTotalCount"></span></button>
+    </div>
     <div class="overflow-x-auto">
       <table class="w-full min-w-[680px] text-sm border-collapse">
         <thead><tr class="text-muted text-xs text-left border-b border-line">
@@ -2818,6 +2820,7 @@ async function openUnsubscribePage(url, opts={}){
     let state=job;
     for(let i=0;i<400;i++){
       state=await poll();
+      if(opts.onProgress && state.status==='opening') opts.onProgress(state.message||'Starting the browser', i);
       if(state.status!=='opening' && !(opts.waitClose && state.status==='confirmed' && !state.closed)) break;
       await new Promise(resolve=>setTimeout(resolve,1000));
     }
@@ -2856,9 +2859,13 @@ async function unsubscribeManualInBrowser(items){
   let confirmed=0, waiting=0, failed=0, i=0;
   for(;i<items.length;i++){
     const item=items[i];
-    spamMsg('Unsubscribe page '+(i+1)+' of '+items.length+'.','text-muted');
+    const tally=()=>' So far: '+confirmed+' confirmed, '+waiting+' need a check, '+failed+' failed.';
+    const show=(what,secs)=>spamMsg('Browser unsubscribe, page '+(i+1)+' of '+items.length+': '+item.address+'. '+what+
+      (secs?' ('+secs+' s)':'')+'.'+tally(),'text-muted');
+    show('Starting the browser',0);
     try{
-      const state=await openUnsubscribePage(item.url,{address:item.address,confirmed:true,quiet:true,waitClose:true});
+      const state=await openUnsubscribePage(item.url,{address:item.address,confirmed:true,quiet:true,waitClose:true,
+        onProgress:(what,secs)=>show(what,secs)});
       if(state && state.status==='confirmed') confirmed++;
       else if(!state || state.status==='error'){ failed++; log('[unsubscribe] '+item.address+': '+(state?state.message:'No result.')); }
       else { waiting++; log('[unsubscribe] '+item.address+': '+state.message); }
@@ -2901,9 +2908,23 @@ if($('spamUnsub')) $('spamUnsub').onclick=async()=>{
       skipDone = (choice==='skip');
     }
   }catch(_){ /* precheck failed -> just proceed with all */ }
-  spamMsg('Unsubscribing '+addrs.length+' sender(s)… this can take a moment.','text-muted');
+  spamMsg('Unsubscribing '+addrs.length+' sender(s). Starting...','text-muted');
+  let polling=true;
+  (async()=>{
+    while(polling){
+      await new Promise(resolve=>setTimeout(resolve,1000));
+      if(!polling) break;
+      try{
+        const p=await (await fetch('/api/spam-unsubscribe-progress/'+encodeURIComponent(SID))).json();
+        if(polling && p.active && p.total){
+          spamMsg('Unsubscribing sender '+p.index+' of '+p.total+': '+p.address+'. '+p.step+'... ('+p.elapsed+' s). So far: '+
+            p.auto+' done, '+p.manual+' need a page, '+p.failed+' failed.','text-muted');
+        }
+      }catch(_){ /* the next poll tries again */ }
+    }
+  })();
   try{
-    const r=await api('/api/spam-unsubscribe',{sid:SID,addresses:addrs,skip_done:skipDone});
+    const r=await api('/api/spam-unsubscribe',{sid:SID,addresses:addrs,skip_done:skipDone}).finally(()=>{polling=false;});
     const auto=(r.unsubscribed||[]).length, manual=(r.manual||[]).length, failed=(r.failed||[]).length;
     const skipped=r.skipped||0;
     const noMethod=Math.max(0,(r.requested||0)-(r.with_method||0));

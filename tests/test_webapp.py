@@ -146,6 +146,37 @@ class WebApiTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 400)
                 opened.assert_not_called()
 
+    def test_spam_unsubscribe_reports_progress(self):
+        from imap_cleanup_tool import webapp, unsubscribe
+
+        sess = webapp.Session("sid-unsub-progress", None, "imap.x.com", 993, "u@x.com")
+        targets = [{"address": "news@x.com", "mailto": "", "oneclick": True,
+                    "http": "https://x.com/u"}]
+        seen = []
+
+        def one_click(_url):
+            seen.append(self.client.get(
+                f"/api/spam-unsubscribe-progress/{sess.sid}").json())
+            return True
+
+        with mock.patch.dict(webapp._SESSIONS, {sess.sid: sess}), \
+                mock.patch.object(webapp.spamstore, "unsub_targets", return_value=targets), \
+                mock.patch.object(webapp.spamstore, "mark_unsubscribed"), \
+                mock.patch.object(webapp.notifications, "has_active_profile",
+                                  return_value=False), \
+                mock.patch.object(unsubscribe, "http_one_click", side_effect=one_click):
+            response = self.client.post("/api/spam-unsubscribe", json={
+                "sid": sess.sid, "addresses": ["news@x.com"]})
+            self.assertEqual(response.json()["unsubscribed"], ["news@x.com"])
+            final = self.client.get(f"/api/spam-unsubscribe-progress/{sess.sid}").json()
+        self.assertEqual((seen[0]["active"], seen[0]["index"], seen[0]["total"],
+                          seen[0]["address"], seen[0]["step"]),
+                         (True, 1, 1, "news@x.com", "Sending the one-click request"))
+        self.assertEqual((final["active"], final["auto"], final["step"]),
+                         (False, 1, "Done"))
+        self.assertEqual(self.client.get(
+            "/api/spam-unsubscribe-progress/other-sid").status_code, 440)
+
     def test_browser_ai_help_needs_a_local_model(self):
         from imap_cleanup_tool import webapp, unsubscribe_browser
 

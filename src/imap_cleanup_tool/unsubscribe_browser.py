@@ -302,16 +302,22 @@ def _act(page, control: dict) -> bool:
 
 
 def run_steps(page, email_address: str, auto_submit: bool, chooser=None,
-              max_steps: int = MAX_STEPS, clock=time.monotonic) -> tuple[str, str]:
+              max_steps: int = MAX_STEPS, clock=time.monotonic,
+              report=None) -> tuple[str, str]:
     """Work through an unsubscribe page. Return (status, message).
 
     Statuses: confirmed, submitted (request sent, no confirmation), filled,
-    and manual.
+    and manual. ``report`` gets a short text for each action, for the UI.
     """
+    def note(text: str) -> None:
+        if report is not None:
+            report(text)
+
     deadline = clock() + (TIME_LIMIT if chooser is None else MODEL_TIME_LIMIT)
     sent = False
     clicked = set()
-    for _ in range(max_steps):
+    for number in range(1, max_steps + 1):
+        note(f"Step {number}: reading the page")
         text = _page_text(page)
         state = classify_text(text)
         if state == "confirmed":
@@ -351,6 +357,7 @@ def run_steps(page, email_address: str, auto_submit: bool, chooser=None,
             return "manual", "The page has more than one unsubscribe option."
         if len(options) == 1:
             if not options[0].get("checked"):
+                note(f'Step {number}: selecting "{options[0]["label"]}"')
                 _act(page, options[0])
             changed = True
         control, problem = pick_action(controls, page.url, changed, email_form)
@@ -358,6 +365,7 @@ def run_steps(page, email_address: str, auto_submit: bool, chooser=None,
             candidates = model_candidates(controls, page.url)
             if not candidates:
                 return "manual", problem
+            note(f"Step {number}: asking the local AI model which control to use")
             try:
                 choice = chooser(_model_text(text, email_address), candidates)
             except RuntimeError as exc:
@@ -374,12 +382,14 @@ def run_steps(page, email_address: str, auto_submit: bool, chooser=None,
         if _needs_manual_step(page):
             return "manual", "The page needs a login, CAPTCHA, or another manual step."
         if control["kind"] in ("checkbox", "radio"):
+            note(f'Step {number}: selecting "{control["label"]}"')
             _act(page, control)
             continue
         key = (page.url, control["label"].lower())
         if key in clicked:
             break
         clicked.add(key)
+        note(f'Step {number}: clicking "{control["label"]}"')
         if not _act(page, control):
             return "manual", "The page did not respond to the unsubscribe button."
         sent = True
@@ -466,6 +476,7 @@ def open_page(sid: str, url: str, email_address: str, auto_submit: bool,
                         target = prefill_coach_url(url, email_address)
                     except ValueError:
                         pass
+                    job.message = "Loading the unsubscribe page"
                     page.goto(target, wait_until="domcontentloaded", timeout=30000)
                     try:
                         page.wait_for_load_state("load", timeout=10000)
@@ -475,8 +486,12 @@ def open_page(sid: str, url: str, email_address: str, auto_submit: bool,
                     if blocked:
                         job.status, job.message = "manual", blocked[-1]
                     else:
+                        def report(text):
+                            job.message = text
+
                         job.status, job.message = run_steps(
-                            page, email_address, auto_submit, chooser=chooser)
+                            page, email_address, auto_submit, chooser=chooser,
+                            report=report)
                         if blocked and job.status != "confirmed":
                             job.status, job.message = "manual", blocked[-1]
                     ticks = 0

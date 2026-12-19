@@ -108,8 +108,12 @@ class StepTests(unittest.TestCase):
             {"text": "Confirm that you want to unsubscribe.",
              "controls": [button(0, "Unsubscribe")], "next": 1},
             {"text": "You have been unsubscribed.", "controls": []}])
-        self.assertEqual(self.run_flow(flow)[0], "confirmed")
+        notes = []
+        self.assertEqual(browser.run_steps(flow.page, "mailbox@example.com", True,
+                                           report=notes.append)[0], "confirmed")
         self.assertEqual(flow.acted, ["Unsubscribe"])
+        self.assertEqual(notes, ["Step 1: reading the page", 'Step 1: clicking "Unsubscribe"',
+                                 "Step 2: reading the page"])
 
     def test_preference_center_selects_all_option_then_saves(self):
         option = {"idx": 1, "kind": "checkbox", "label": "Unsubscribe from all emails",

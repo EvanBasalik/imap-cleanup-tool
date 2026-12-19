@@ -208,9 +208,10 @@ class WebApiTests(unittest.TestCase):
                     "browser_control": True, "auto_submit": True,
                     "email_address": "wrong@example.com"})
                 self.assertEqual(response.status_code, 200)
-                open_page.assert_called_once_with(
-                    sid, "https://newsletter.example/unsubscribe",
-                    "mailbox@example.com", True)
+                self.assertEqual(open_page.call_args.args, (
+                    "mailbox@example.com", "https://newsletter.example/unsubscribe",
+                    "mailbox@example.com", True))
+                open_page.call_args.kwargs["on_submitted"]()  # no address: no-op
                 open_page.reset_mock()
                 response = self.client.post("/api/unsubscribe-page", json={
                     "sid": sid, "browser_control": True, "url":
@@ -232,6 +233,29 @@ class WebApiTests(unittest.TestCase):
                     "/api/unsubscribe-page/" + sid + "/other").status_code, 404)
         finally:
             webapp._SESSIONS.pop(sid, None)
+
+    def test_browser_unsubscribe_works_offline_and_marks_sender_done(self):
+        from imap_cleanup_tool import spamstore, unsubscribe_browser
+        job = mock.Mock()
+        job.snapshot.return_value = {"job_id": "job", "status": "opening"}
+        with mock.patch.object(spamstore, "count", return_value=2), \
+                mock.patch.object(spamstore, "mark_unsubscribed") as mark, \
+                mock.patch.object(unsubscribe_browser, "open_page",
+                                  return_value=job) as open_page:
+            r = self.client.post("/api/unsubscribe-page", json={
+                "account": "Me@Example.com", "address": "News@Shop.example",
+                "url": "https://shop.example/unsub", "browser_control": True})
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(open_page.call_args.args[0], "me@example.com")
+            open_page.call_args.kwargs["on_submitted"]()
+            self.assertEqual(mark.call_args.args[:3],
+                             ("me@example.com", "news@shop.example", "browser"))
+            with mock.patch.object(unsubscribe_browser, "get_job",
+                                   return_value=job) as get_job:
+                r = self.client.get("/api/unsubscribe-page/-/job",
+                                    params={"account": "me@example.com"})
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(get_job.call_args.args, ("me@example.com", "job"))
 
     def test_spam_list_prefills_only_supported_links(self):
         from urllib.parse import parse_qs, urlsplit

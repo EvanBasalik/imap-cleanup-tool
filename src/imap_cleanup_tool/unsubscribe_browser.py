@@ -141,7 +141,8 @@ class BrowserJob:
                 "message": self.message, "closed": self.closed}
 
 
-def open_page(sid: str, url: str, email_address: str, auto_submit: bool) -> BrowserJob:
+def open_page(sid: str, url: str, email_address: str, auto_submit: bool,
+              on_submitted=None) -> BrowserJob:
     validate_email_address(email_address)
     validate_public_url(url, resolve=False)
     try:
@@ -217,6 +218,19 @@ def open_page(sid: str, url: str, email_address: str, auto_submit: bool) -> Brow
                                 page, email_address, auto_submit)
                         if blocked:
                             job.status, job.message = "manual", blocked[-1]
+                    if job.status == "submitted":
+                        if on_submitted is not None:
+                            try:
+                                on_submitted()
+                            except Exception as exc:  # noqa: BLE001 - keep the window state
+                                job.message += f" Could not mark the sender as done: {exc}"
+                        # Leave the confirmation on screen briefly, then close the
+                        # window so that the next unsubscribe page can open.
+                        for _ in range(16):
+                            if job.stop.is_set() or page.is_closed():
+                                break
+                            page.wait_for_timeout(250)
+                        job.stop.set()
                     while not job.stop.is_set() and not page.is_closed():
                         try:
                             page.wait_for_timeout(250)

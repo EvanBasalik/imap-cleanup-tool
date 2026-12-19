@@ -1320,6 +1320,13 @@ Login pages, CAPTCHA, multiple email fields, and unclear buttons need manual act
 The app reports a submitted request, not a confirmed unsubscribe.
 Check the website for confirmation.
 
+When **Browser control** is on, the **link ↗** in the Unsub column also opens
+the page with Playwright. The bulk **Unsubscribe** button does the same for each
+sender that needs a page. It opens one page at a time. After a submit, the app
+marks the sender as done, adds its domain to the Target list, and closes the
+window. A page that needs you stays open. The app stops when 3 windows are open.
+This works without an IMAP connection.
+
 Install the browser extra for this feature:
 
 ```bash

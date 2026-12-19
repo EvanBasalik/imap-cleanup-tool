@@ -485,7 +485,9 @@ def create_app():
         folders: list[str] = Field(default_factory=list)
 
     class UnsubscribePageIn(BaseModel):
-        sid: str
+        sid: str | None = None
+        account: str = ""
+        address: str = ""
         url: str = Field(..., min_length=1, max_length=16384)
         browser_control: bool = False
         auto_submit: bool = False
@@ -1716,7 +1718,7 @@ def create_app():
 
     @app.post("/api/unsubscribe-page")
     def unsubscribe_page(body: UnsubscribePageIn) -> dict[str, Any]:
-        sess = _session(body.sid)
+        user = _spam_account(body.sid, body.account)
         from . import unsubscribe_browser
         from .unsubscribe import (prefill_coach_url, unwrap_safelinks,
                                   validate_email_address)
@@ -1725,13 +1727,23 @@ def create_app():
         try:
             url = unwrap_safelinks(body.url)
             if body.browser_control:
+                sender = body.address.strip().lower()
+
+                def on_submitted() -> None:
+                    if not sender:
+                        return
+                    now = datetime.now().astimezone().isoformat(timespec="seconds")
+                    spamstore.mark_unsubscribed(
+                        user, sender, "browser",
+                        "unsubscribe form submitted in the browser", now)
+
                 job = unsubscribe_browser.open_page(
-                    sess.sid, url, sess.user, body.auto_submit)
+                    user.lower(), url, user, body.auto_submit, on_submitted=on_submitted)
                 return job.snapshot()
-            validate_email_address(sess.user)
+            validate_email_address(user)
             unsubscribe_browser.validate_public_url(url, resolve=False)
             try:
-                url = prefill_coach_url(url, sess.user)
+                url = prefill_coach_url(url, user)
             except ValueError:
                 pass
             return {"url": url}
@@ -1741,10 +1753,11 @@ def create_app():
             raise HTTPException(503, str(exc)) from exc
 
     @app.get("/api/unsubscribe-page/{sid}/{job_id}")
-    def unsubscribe_page_status(sid: str, job_id: str) -> dict[str, Any]:
-        _session(sid)
+    def unsubscribe_page_status(sid: str, job_id: str,
+                                account: str = "") -> dict[str, Any]:
+        user = _spam_account(None if sid == "-" else sid, account)
         from .unsubscribe_browser import get_job
-        job = get_job(sid, job_id)
+        job = get_job(user.lower(), job_id)
         if job is None:
             raise HTTPException(404, "The unsubscribe task was not found.")
         return job.snapshot()

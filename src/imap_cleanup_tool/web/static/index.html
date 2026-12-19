@@ -2791,10 +2791,10 @@ function renderSpam(items){
       +'<td class="py-2 px-2">'+rawLink+'</td>';
     tr.querySelector('input').onchange=(e)=>{ const a=e.target.dataset.addr; if(e.target.checked) spamState.sel.add(a); else spamState.sel.delete(a); updateSpamSel(); };
     const pv=tr.querySelector('.spam-preview'); if(pv) pv.onclick=()=>openSubjects(it.address);
-    const unsubOpen=tr.querySelector('.spam-open-unsub'); if(unsubOpen) unsubOpen.onclick=()=>openUnsubscribePage(it.unsub_url);
+    const unsubOpen=tr.querySelector('.spam-open-unsub'); if(unsubOpen) unsubOpen.onclick=()=>openUnsubscribePage(it.unsub_url,{address:it.address});
     const oneClick=tr.querySelector('.spam-oneclick-post'); if(oneClick) oneClick.onclick=()=>sendOneClickPost(it);
     const unsubLink=tr.querySelector('.spam-unsub-link'); if(unsubLink) unsubLink.onclick=(e)=>{
-      if($('unsubBrowserControl').checked){ e.preventDefault(); openUnsubscribePage(it.unsub_url); }
+      if(unsubBrowserOn()){ e.preventDefault(); openUnsubscribePage(it.unsub_url,{address:it.address}); }
     };
     body.appendChild(tr);
   });
@@ -2896,45 +2896,91 @@ if($('spamAddBtn')) $('spamAddBtn').onclick=async()=>{
     spamMsg('Added '+addr+' to the spam list.','text-ok'); spamState.offset=0; loadSpam(); refreshLoadSpam(); }
   catch(e){ spamMsg('Error: '+e.message,'text-danger'); }
 };
-async function openUnsubscribePage(url){
-  if(!SID){ spamMsg('Connect first.','text-warn'); return; }
-  if(!url){ spamMsg('Paste an unsubscribe URL first.','text-warn'); return; }
-  const sid=SID, browserControl=$('unsubBrowserControl').checked;
+function unsubBrowserOn(){ return !!($('unsubBrowserControl') && $('unsubBrowserControl').checked); }
+async function pollUnsubJob(sid, jobId, waitClose){
+  const path='/api/unsubscribe-page/'+encodeURIComponent(sid||'-')+'/'+encodeURIComponent(jobId)+'?account='+encodeURIComponent(spamAcct()||'');
+  let state=null;
+  for(let i=0;i<60;i++){
+    const response=await fetch(path);
+    state=await response.json();
+    if(!response.ok) throw new Error(state.detail||response.statusText);
+    if(state.status!=='opening' && !(waitClose && state.status==='submitted' && !state.closed)) return state;
+    await new Promise(resolve=>setTimeout(resolve,1000));
+  }
+  return state;
+}
+// Opens one unsubscribe page. With browser control, Playwright fills (and can
+// submit) the form. Returns the final job state, or null for a plain tab.
+async function openUnsubscribePage(url, opts){
+  opts=opts||{};
+  const sid=SID;
+  if(!sid && !spamAcct()){ spamMsg('Enter your account name on the Cleanup tab first.','text-warn'); return null; }
+  if(!url){ spamMsg('Paste an unsubscribe URL first.','text-warn'); return null; }
+  const browserControl=unsubBrowserOn();
   const autoSubmit=browserControl&&$('unsubAutoSubmit').checked;
   let hostname;
   try{ hostname=new URL(url).hostname; }
-  catch(e){ spamMsg('Error: '+e.message,'text-danger'); return; }
-  if(autoSubmit && !(await confirmDialog({
+  catch(e){ spamMsg('Error: '+e.message,'text-danger'); return null; }
+  if(autoSubmit && !opts.confirmed && !(await confirmDialog({
     title:'Submit the unsubscribe form on this site?',
-    message:hostname+'\n\nThe app will also click the unsubscribe button if the form is clear.',
-    okText:'Unsubscribe'}))) return;
+    message:(opts.address?opts.address+'\n':'')+hostname+'\n\nThe app will also click the unsubscribe button if the form is clear.',
+    okText:'Unsubscribe'}))) return null;
   let tab=null;
   if(!browserControl){
     tab=window.open('about:blank','_blank');
-    if(!tab){ spamMsg('The browser blocked the new tab. Allow popups for this app.','text-warn'); return; }
+    if(!tab){ spamMsg('The browser blocked the new tab. Allow popups for this app.','text-warn'); return null; }
     tab.opener=null;
   }
   try{
-    spamMsg('Opening the unsubscribe page.','text-muted');
-    const r=await api('/api/unsubscribe-page',{sid,url,browser_control:browserControl,auto_submit:autoSubmit});
-    if(!browserControl){ tab.location.replace(r.url); return; }
-    for(let i=0;i<60;i++){
-      const response=await fetch('/api/unsubscribe-page/'+encodeURIComponent(sid)+'/'+encodeURIComponent(r.job_id));
-      const state=await response.json();
-      if(!response.ok) throw new Error(state.detail||response.statusText);
-      if(state.status!=='opening'){
-        spamMsg(state.message,state.status==='error'?'text-danger':(state.status==='manual'?'text-warn':'text-ok'));
-        return;
-      }
-      await new Promise(resolve=>setTimeout(resolve,1000));
+    if(!opts.quiet) spamMsg('Opening the unsubscribe page'+(browserControl?' in a Playwright window':'')+'.','text-muted');
+    const r=await api('/api/unsubscribe-page',{sid,account:spamAcct(),address:opts.address||'',url,browser_control:browserControl,auto_submit:autoSubmit});
+    if(!browserControl){ tab.location.replace(r.url); return null; }
+    const state=await pollUnsubJob(sid, r.job_id, !!opts.waitClose);
+    if(state && state.status==='submitted' && opts.address){
+      const d=domainOf(opts.address); if(d) addDomainsToTargets([d]);
     }
-    spamMsg('The unsubscribe page is still loading. Check the browser window.','text-warn');
+    if(!opts.quiet){
+      if(!state || state.status==='opening') spamMsg('The unsubscribe page is still loading. Check the browser window.','text-warn');
+      else spamMsg((opts.address?opts.address+': ':'')+state.message,state.status==='error'?'text-danger':(state.status==='manual'?'text-warn':'text-ok'));
+      if(state && state.status==='submitted') loadSpam();
+    }
+    return state;
   }catch(e){
     if(tab) tab.close();
+    if(opts.quiet) throw e;
     spamMsg('Error: '+e.message,'text-danger');
+    return null;
   }
 }
-if($('unsubBrowserControl')) $('unsubBrowserControl').onchange=()=>{
+// Bulk Unsubscribe leftovers: send each manual page through Playwright, one at a time.
+async function unsubscribeManualInBrowser(items){
+  const autoSubmit=$('unsubAutoSubmit').checked;
+  if(!(await confirmDialog({title:'Open the manual unsubscribe pages?',
+    message:items.length+' sender(s) need an unsubscribe page. The app opens each page in a Playwright window'+(autoSubmit?' and submits the form when it is clear.':' and fills in your email address.')+'\n\nA page that needs you stays open. The app stops when '+'3 windows are open.',
+    okText:'Open pages'}))) return;
+  let submitted=0, waiting=0, failed=0, i=0;
+  for(; i<items.length; i++){
+    const it=items[i];
+    spamMsg('Unsubscribe page '+(i+1)+' of '+items.length+': '+it.address+'.','text-muted');
+    let state=null;
+    try{ state=await openUnsubscribePage(it.url,{address:it.address,confirmed:true,quiet:true,waitClose:true}); }
+    catch(e){
+      if(/Close an unsubscribe window/i.test(e.message)) break;
+      failed++; log('[unsubscribe] '+it.address+': '+e.message); continue;
+    }
+    if(!state) { failed++; continue; }
+    if(state.status==='submitted') submitted++;
+    else if(state.status==='error'){ failed++; log('[unsubscribe] '+it.address+': '+state.message); }
+    else { waiting++; log('[unsubscribe] '+it.address+': '+state.message); }
+  }
+  const left=items.length-i;
+  let msg='Browser unsubscribe: '+submitted+' submitted';
+  if(waiting) msg+=', '+waiting+' open and waiting for you';
+  if(failed) msg+=', '+failed+' failed (see the log)';
+  if(left) msg+='. '+left+' not opened because 3 windows are open. Close them, then click Unsubscribe again';
+  spamMsg(msg+'.', (failed||left)?'text-warn':'text-ok');
+  loadSpam();
+}if($('unsubBrowserControl')) $('unsubBrowserControl').onchange=()=>{
   $('unsubAutoSubmit').disabled=!$('unsubBrowserControl').checked;
   if(!$('unsubBrowserControl').checked) $('unsubAutoSubmit').checked=false;
 };
@@ -3013,11 +3059,12 @@ if($('spamUnsub')) $('spamUnsub').onclick=async()=>{
       // jump the list to the "manual" filter so the leftovers are the only rows.
       spamState.unsub='manual';
       if($('spamUnsubFilter')) $('spamUnsubFilter').value='manual';
-      msg+='. Showing the '+manual+' manual one'+(manual===1?'':'s')+' below - open each with its "link ↗"';
+      msg+=unsubBrowserOn()?('. '+manual+' need'+(manual===1?'s':'')+' a page - the app opens '+(manual===1?'it':'them')+' with Playwright next'):('. Showing the '+manual+' manual one'+(manual===1?'':'s')+' below - open each with its "link ↗"');
     }
     toast(msg+'.', warn?'border-warn/50 bg-warn/15 text-warn':'border-ok/50 bg-ok/15 text-ok');
     spamMsg(msg+'.', warn?'text-warn':'text-ok');
     spamState.offset=0; loadSpam();
+    if(manual && unsubBrowserOn()) await unsubscribeManualInBrowser(r.manual||[]);
   }catch(e){ spamMsg('Error: '+e.message,'text-danger'); toastErr(e.message); }
 };
 if($('spamFlag')) $('spamFlag').onclick=async()=>{

@@ -6,11 +6,61 @@ sender address used to crash. These tests cover the UTF-8 paths.
 
 import base64
 import imaplib
+import io
 import unittest
+from unittest import mock
 
 from imap_cleanup_tool import core
 from imap_cleanup_tool import notifications as nt
 from imap_cleanup_tool.rules import RuleError
+
+
+class ImapResponseLineTests(unittest.TestCase):
+    def test_uid_search_accepts_response_over_default_limit(self):
+        uids = b" ".join(str(uid).encode() for uid in range(1, 180001))
+        response = b"* SEARCH " + uids + b"\r\n"
+        self.assertGreater(len(response), imaplib._MAXLINE)
+        incoming = io.BytesIO(
+            b"* PREAUTH ready\r\n"
+            b"* CAPABILITY IMAP4rev1\r\nA0 OK CAPABILITY completed\r\n"
+            + response + b"A1 OK SEARCH completed\r\n")
+
+        def open_connection(conn, *_args, **_kwargs):
+            conn.file = incoming
+            conn.sock = mock.Mock()
+
+        with mock.patch.object(core._IMAP4_SSL, "open", open_connection), \
+                mock.patch.object(core._IMAP4_SSL, "send"), \
+                mock.patch.object(imaplib, "Int2AP", return_value=b"A"):
+            conn = core._IMAP4_SSL("example.test")
+            conn.state = "SELECTED"
+            self.assertEqual(conn.uid("SEARCH", None, "ALL"), ("OK", [uids]))
+
+    def test_response_limit_is_bounded_and_includes_exact_boundary(self):
+        conn = object.__new__(core._IMAP4_SSL)
+        for size in (31, 32, 33):
+            with self.subTest(size=size):
+                conn.file = io.BytesIO(b"x" * (size - 2) + b"\r\n")
+                with mock.patch.object(core, "IMAP_MAX_LINE", 32):
+                    if size <= 32:
+                        self.assertEqual(len(conn.readline()), size)
+                    else:
+                        with self.assertRaisesRegex(
+                                imaplib.IMAP4.error, "response line exceeds"):
+                            conn.readline()
+
+    def test_password_and_oauth_connections_use_large_line_client(self):
+        for oauth in (False, True):
+            with self.subTest(oauth=oauth), \
+                    mock.patch.object(core, "_IMAP4_SSL") as client:
+                connect = core.connect_oauth if oauth else core.connect
+                conn = connect("example.test", 993, "user", "secret", 45)
+                self.assertIs(conn, client.return_value)
+                client.assert_called_once_with("example.test", 993, timeout=45)
+                if oauth:
+                    conn.authenticate.assert_called_once()
+                else:
+                    conn.login.assert_called_once_with("user", "secret")
 
 
 class ImapLoginTests(unittest.TestCase):

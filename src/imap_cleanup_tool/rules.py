@@ -50,7 +50,7 @@ def _imap_date(value: str) -> str:
     for fmt in ("%Y-%m-%d", "%d-%b-%Y", "%d/%m/%Y"):
         try:
             parsed = datetime.strptime(value, fmt)
-            return f"{parsed.day:02d}-{_MONTHS[parsed.month - 1]}-{parsed.year}"
+            return f"{parsed.day:02d}-{_MONTHS[parsed.month - 1]}-{parsed.year:04d}"
         except ValueError:
             continue
     raise RuleError(f"Invalid date: {value!r} (use YYYY-MM-DD)")

@@ -8,6 +8,7 @@ parsing are plain functions so they can be unit-tested without litellm.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -21,6 +22,7 @@ from .core import StopRequested, logger
 # hang. Small batches keep each call bounded, cancellable and loggable.
 LLM_BATCH_SIZE = 25
 LLM_TIMEOUT = 120          # seconds per LLM request
+LOCAL_LLM_TIMEOUT = 600    # local models may run on a CPU
 
 _SYSTEM = (
     "You are an email-triage assistant. The user wants to bulk-delete junk, "
@@ -127,6 +129,10 @@ def _friendly_llm_error(exc: Exception, model: str) -> RuntimeError:
     """Translate a raw litellm exception into an actionable message."""
     msg = str(exc)
     low = msg.lower()
+    if "timeout" in low or "timed out" in low or isinstance(exc, TimeoutError):
+        return RuntimeError(
+            f"The model '{model}' did not respond before the timeout. "
+            "Check the server load or use a smaller model.")
     if ("api_key" in low or "missing credentials" in low or "no api key" in low
             or "openai_api_key" in low or "authenticationerror" in low
             or "invalid api key" in low or "incorrect api key" in low
@@ -135,8 +141,8 @@ def _friendly_llm_error(exc: Exception, model: str) -> RuntimeError:
             f"The model '{model}' needs a valid API key. Add your API key in the "
             f"AI model settings, or use a free local model (Ollama).")
     if ("connection" in low or "forcibly closed" in low or "10054" in low
-            or "refused" in low or "max retries" in low or "timed out" in low
-            or "timeout" in low or "apiconnectionerror" in low):
+            or "refused" in low or "max retries" in low
+            or "apiconnectionerror" in low):
         return RuntimeError(
             f"Could not reach the model server for '{model}'. If this is a local "
             f"Ollama model, make sure Ollama is running and the model is pulled; "
@@ -218,7 +224,10 @@ def _call_once(litellm, kwargs: dict):
     try:
         return litellm.completion(response_format={"type": "json_object"},
                                   **kwargs)
-    except Exception:  # pragma: no cover - model may not support the param
+    except Exception as exc:  # model may not support the param
+        if (isinstance(exc, TimeoutError) or "timeout" in str(exc).lower()
+                or "timed out" in str(exc).lower()):
+            raise
         return litellm.completion(**kwargs)
 
 
@@ -253,8 +262,9 @@ def _batch_cost(model_cfg: dict, pt: int, ct: int):
 
 def evaluate(report: dict, model_cfg: dict, max_retries: int = 3,
              batch_size: int = LLM_BATCH_SIZE, should_stop=None,
-             timeout: int = LLM_TIMEOUT, record_cost=None,
-             known_spam: set | None = None) -> dict:
+             timeout: int | None = None, record_cost=None,
+             known_spam: set | None = None,
+             resume_account: str | None = None) -> dict:
     """Ask the LLM which flagged senders to delete, in batches.
 
     Flagged senders are sent ``batch_size`` at a time (each call retried up to
@@ -275,6 +285,8 @@ def evaluate(report: dict, model_cfg: dict, max_retries: int = 3,
         raise RuntimeError("AI features need the [ai] extra: "
                            "pip install \"imap-cleanup-tool[ai]\"") from exc
 
+    if timeout is None:
+        timeout = LOCAL_LLM_TIMEOUT if _is_local_model(model_cfg) else LLM_TIMEOUT
     base_kwargs = {"model": model_cfg["model"], "temperature": 0,
                    "timeout": timeout}
     if model_cfg.get("api_key"):
@@ -303,17 +315,44 @@ def evaluate(report: dict, model_cfg: dict, max_retries: int = 3,
     flagged = [s for s in flagged_all if s["sender"].lower() not in known]
     total = len(flagged)
     pt = ct = 0
+    checkpoint = None
+    if resume_account is not None:
+        from .llmcache import LLMCache
+        checkpoint = LLMCache()
     try:
         for start in range(0, total, max(1, batch_size)):
             if should_stop is not None and should_stop():
                 raise StopRequested
             batch = flagged[start:start + batch_size]
-            v, bpt, bct = _evaluate_batch(litellm, base_kwargs, batch, max_retries)
+            fingerprint = ""
+            saved = None
+            if checkpoint is not None:
+                fingerprint = hashlib.sha256(json.dumps({
+                    "model": model_cfg["model"],
+                    "api_base": (model_cfg.get("api_base") or
+                                 (_ollama_base(model_cfg) if _is_local_model(model_cfg)
+                                  else "")),
+                    "system": _SYSTEM,
+                    "input": _user_message(batch),
+                }, sort_keys=True).encode("utf-8")).hexdigest()
+                saved = checkpoint.get(resume_account, fingerprint)
+            if saved is not None:
+                v, bpt, bct = (saved["verdicts"], saved["prompt_tokens"],
+                               saved["completion_tokens"])
+                logger.info("LLM reused %d/%d flagged sender(s) from saved batches.",
+                            min(start + batch_size, total), total)
+            else:
+                v, bpt, bct = _evaluate_batch(litellm, base_kwargs, batch, max_retries)
+                if record_cost is not None and (bpt or bct):
+                    record_cost(bpt, bct, _batch_cost(model_cfg, bpt, bct) or 0)
+                if (checkpoint is not None and
+                        set(v) == {s["sender"].strip().lower() for s in batch}):
+                    checkpoint.put(resume_account, fingerprint, {
+                        "verdicts": v, "prompt_tokens": bpt,
+                        "completion_tokens": bct})
             verdicts.update(v)
             pt += bpt
             ct += bct
-            if record_cost is not None and (bpt or bct):
-                record_cost(bpt, bct, _batch_cost(model_cfg, bpt, bct) or 0)
             logger.info("LLM evaluated %d/%d flagged sender(s) ...",
                         min(start + batch_size, total), total)
     except (StopRequested, RuntimeError):

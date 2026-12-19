@@ -22,6 +22,7 @@ Install the dependencies with::
 # annotation objects, not strings.
 
 import csv
+from contextlib import asynccontextmanager
 import io
 import json
 import logging
@@ -30,7 +31,7 @@ import threading
 import time
 import uuid
 import zipfile
-from datetime import datetime
+from datetime import date as Date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -208,6 +209,7 @@ class RunState:
         self.stop = threading.Event()
         self.result: dict[str, Any] = {}
         self.error: str | None = None
+        self.progress: dict[str, int] | None = None
 
 
 class Session:
@@ -314,6 +316,7 @@ def _start_run(session: "Session", kind: str, work) -> "RunState":
             run.error = str(exc)
             session.add_log(f"[ERROR] {exc}")
         finally:
+            session.touch()
             _RUN_BY_THREAD.pop(threading.get_ident(), None)
 
     threading.Thread(target=worker, daemon=True).start()
@@ -396,6 +399,11 @@ def create_app():
         folders: list[str] = Field(default_factory=lambda: ["INBOX"])
         threshold: float = 6.0
         sample_size: int = 5
+        max_messages: int = Field(default=200000, gt=0)
+        cycle_size: int = Field(default=20000, gt=0)
+        resume_downloads: bool = True
+        start_date: Date | None = None
+        end_date: Date | None = None
         exclude: str = ""                    # one address per line
         weights: dict | None = None
         batch_size: int = core.UID_CHUNK_SIZE
@@ -469,6 +477,12 @@ def create_app():
         sid: str
         sender: str
         folders: list[str] = Field(default_factory=list)
+
+    class UnsubscribePageIn(BaseModel):
+        sid: str
+        url: str = Field(..., min_length=1, max_length=16384)
+        browser_control: bool = False
+        auto_submit: bool = False
 
     class SendersIn(Match):
         sid: str
@@ -557,6 +571,11 @@ def create_app():
         ai_model: str = ""    # non-encrypted LLM model config name
         ai_threshold: float = 6.0
         ai_sample: int = 5
+        ai_max_messages: int = Field(default=200000, gt=0)
+        ai_cycle_size: int = Field(default=20000, gt=0)
+        ai_resume_downloads: bool = True
+        ai_start_date: Date | None = None
+        ai_end_date: Date | None = None
         ai_skip_llm: bool = False     # heuristic only (no model)
         ai_report_only: bool = False  # build report, delete nothing (emailed if on)
         ai_flag_spam: bool = False    # report confirmed senders as spam (1 msg -> Junk)
@@ -597,7 +616,16 @@ def create_app():
         return addresses, domains, exact_domains, None
 
     # ----- app ------------------------------------------------------------- #
-    app = FastAPI(title="imap-cleanup-tool", docs_url="/api/docs")
+    @asynccontextmanager
+    async def lifespan(_app):
+        try:
+            yield
+        finally:
+            from .unsubscribe_browser import shutdown
+            shutdown()
+
+    app = FastAPI(title="imap-cleanup-tool", docs_url="/api/docs",
+                  lifespan=lifespan)
 
     @app.get("/api/meta")
     def meta() -> dict[str, Any]:
@@ -1286,6 +1314,11 @@ def create_app():
 
     def _ai_scope(body: "AIReportIn"):
         """Resolve the optional match scope for AI (filter, or whole folder)."""
+        try:
+            core.validate_ai_limits(body.max_messages, body.start_date,
+                                    body.end_date, body.cycle_size)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
         if body.match_mode == "rule" and body.rule_tree:
             try:
                 return set(), set(), set(), compile_search(
@@ -1308,7 +1341,12 @@ def create_app():
         # missing API key or an unreachable Ollama fails fast with a clear message.
         if model_cfg:
             ai.check_model_ready(model_cfg)
-        cache = _session_cache(sess)
+        if body.resume_downloads:
+            from .headercache import HeaderCache
+            cache = HeaderCache()
+            core.logger.info("Local header cache is ON for resumable AI downloads.")
+        else:
+            cache = _session_cache(sess)
         if cache is not None:
             core.logger.info("Local header cache is ON for this profile.")
         report = core.build_ai_report(
@@ -1317,7 +1355,11 @@ def create_app():
             weights=body.weights, addresses=addresses, domains=domains,
             exact_domains=exact_domains, search_argument=search_argument,
             batch_size=body.batch_size, should_stop=rs.stop.is_set,
-            cache=cache, account=sess.user)
+            cache=cache, account=sess.user,
+            max_messages=body.max_messages, start_date=body.start_date,
+            end_date=body.end_date, cycle_size=body.cycle_size,
+            resume_downloads=body.resume_downloads,
+            progress=lambda state: setattr(rs, "progress", state))
         if model_cfg:
             core.logger.info("Asking %s to evaluate %d flagged sender(s) ...",
                              model_cfg["model"], report["flagged_count"])
@@ -1330,7 +1372,10 @@ def create_app():
                           if getattr(body, "check_spam", True) else None)
             try:
                 ev = ai.evaluate(report, model_cfg, should_stop=rs.stop.is_set,
-                                 record_cost=recorder, known_spam=known_spam)
+                                 record_cost=recorder, known_spam=known_spam,
+                                 resume_account=(json.dumps(
+                                     [sess.host.lower(), sess.port, sess.user])
+                                     if body.resume_downloads else None))
             except core.StopRequested:
                 raise
             except Exception as exc:  # pylint: disable=broad-exception-caught
@@ -1484,19 +1529,27 @@ def create_app():
                 core.logger.warning("Flag-as-spam requested but no Junk/Spam "
                                     "folder found - skipping that step.")
             total = 0
-            for folder in folders:
+            for folder in report["folders"]:
+                scoped = report.get("scope_uids")
+                uid_scope = ({u.encode() for u in scoped.get(folder, [])}
+                             if scoped is not None else None)
+                validity = report.get("scope_uidvalidity", {}).get(folder, "")
+                if uid_scope is not None and not uid_scope:
+                    continue
                 if junk:
                     m, _h = core.flag_senders_as_spam(
                         sess.conn, folder, confirmed, junk, per_sender=1,
                         dry_run=body.dry_run, batch_size=body.batch_size,
-                        should_stop=rs.stop.is_set)
+                        should_stop=rs.stop.is_set, uid_scope=uid_scope,
+                        scope_uidvalidity=validity)
                     core.logger.info("Reported senders as spam in %r: %d "
                                      "message(s) moved to %r.", folder, m, junk)
                 total += core.process_folder(
                     sess.conn, folder, addresses=confirmed, dry_run=body.dry_run,
                     expunge=body.expunge, gmail_trash=gmail,
                     batch_size=body.batch_size, scan_mode="search",
-                    should_stop=rs.stop.is_set)
+                    should_stop=rs.stop.is_set, uid_scope=uid_scope,
+                    scope_uidvalidity=validity)
             verb = "would be deleted" if body.dry_run else "deleted"
             core.logger.info("=> AI Cleanup: %d message(s) %s.", total, verb)
             _notify_run(sess.user, folders, total, dry_run=body.dry_run,
@@ -1608,10 +1661,52 @@ def create_app():
         res = spamstore.list_addresses(sess.user, offset=offset, limit=limit,
                                        search=q, unsub=unsub, sort_by=sort,
                                        sort_dir=dir)
+        from .unsubscribe import prefill_coach_url
+        for item in res["items"]:
+            if item.get("unsub_url"):
+                try:
+                    item["unsub_prefill_url"] = prefill_coach_url(
+                        item["unsub_url"], sess.user)
+                except ValueError:
+                    pass  # Unsupported links retain their existing behavior.
         # so the UI can warn when mailto-unsubscribes can't be sent (no SMTP)
         res["smtp_active"] = notifications.has_active_profile()
         res["unsub_email_total"] = spamstore.count_unsub_email(sess.user)
         return res
+
+    @app.post("/api/unsubscribe-page")
+    def unsubscribe_page(body: UnsubscribePageIn) -> dict[str, Any]:
+        sess = _session(body.sid)
+        from . import unsubscribe_browser
+        from .unsubscribe import prefill_coach_url, validate_email_address
+        if body.auto_submit and not body.browser_control:
+            raise HTTPException(400, "Enable browser control before you enable auto-submit.")
+        try:
+            if body.browser_control:
+                job = unsubscribe_browser.open_page(
+                    sess.sid, body.url, sess.user, body.auto_submit)
+                return job.snapshot()
+            validate_email_address(sess.user)
+            unsubscribe_browser.validate_public_url(body.url, resolve=False)
+            url = body.url
+            try:
+                url = prefill_coach_url(url, sess.user)
+            except ValueError:
+                pass
+            return {"url": url}
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(503, str(exc)) from exc
+
+    @app.get("/api/unsubscribe-page/{sid}/{job_id}")
+    def unsubscribe_page_status(sid: str, job_id: str) -> dict[str, Any]:
+        _session(sid)
+        from .unsubscribe_browser import get_job
+        job = get_job(sid, job_id)
+        if job is None:
+            raise HTTPException(404, "The unsubscribe task was not found.")
+        return job.snapshot()
 
     @app.post("/api/sender-subjects")
     def sender_subjects(body: SenderSubjectsIn) -> dict[str, Any]:
@@ -1736,7 +1831,12 @@ def create_app():
                         sess.user, addr, "oneclick",
                         "one-click request confirmed (HTTP 2xx)", now)
                 else:
-                    manual.append({"address": addr, "url": t["http"]})
+                    url = t["http"]
+                    try:
+                        url = unsub.prefill_coach_url(url, sess.user)
+                    except ValueError:
+                        pass  # Unsupported links retain their existing behavior.
+                    manual.append({"address": addr, "url": url})
                 done_it = True
             # 3) nothing usable left - report why (with any link, for the UI)
             if not done_it:
@@ -1841,7 +1941,8 @@ def create_app():
                 "running": bool(rs and rs.status == "running"),
                 "status": rs.status if rs else None,
                 "run_id": rs.run_id if rs else None,
-                "error": rs.error if rs else None}
+                "error": rs.error if rs else None,
+                "progress": rs.progress if rs else None}
 
     @app.get("/api/senders.csv/{sid}")
     def senders_csv(sid: str):
@@ -1963,9 +2064,22 @@ def create_app():
         for folder in (body.folders or ["INBOX"]):
             args += ["--folder", folder]
         if body.ai_cleanup:
+            try:
+                core.validate_ai_limits(body.ai_max_messages, body.ai_start_date,
+                                        body.ai_end_date, body.ai_cycle_size)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
             args += ["--ai-cleanup",
                      "--ai-threshold", str(body.ai_threshold),
-                     "--ai-sample", str(int(body.ai_sample)), "--yes"]
+                     "--ai-sample", str(int(body.ai_sample)),
+                     "--ai-max-messages", str(body.ai_max_messages),
+                     "--ai-cycle-size", str(body.ai_cycle_size), "--yes"]
+            if not body.ai_resume_downloads:
+                args += ["--ai-no-resume"]
+            if body.ai_start_date:
+                args += ["--ai-start-date", body.ai_start_date.isoformat()]
+            if body.ai_end_date:
+                args += ["--ai-end-date", body.ai_end_date.isoformat()]
             if body.ai_report_only:
                 args += ["--ai-report-only"]
             if body.ai_flag_spam:

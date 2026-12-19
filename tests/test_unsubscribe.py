@@ -66,6 +66,64 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(body, "unsubscribe")
 
 
+class CoachPrefillTests(unittest.TestCase):
+    def test_outlook_tracking_link_opens_coach_with_connected_email(self):
+        import base64
+        import json
+        from urllib.parse import parse_qs, urlencode, urlsplit
+
+        destination = ("https://d.mk.emna.coach.com/optout/index.php"
+                       "?mcID=2176:sample:ot:contact:1&email=old%40example.com")
+        payload = base64.urlsafe_b64encode(json.dumps(
+            {"linkUrl": destination}).encode()).decode().rstrip("=")
+        tracking = "https://e.mk.emna.coachoutlet.com/c2/sample?" + urlencode(
+            {"jwtP": payload, "jwtS": "sample-signature"})
+        wrapped = "https://na01.safelinks.protection.outlook.com/?" + urlencode(
+            {"url": tracking})
+        result = u.prefill_coach_url(wrapped, "mailbox+tag@example.com")
+        parsed = urlsplit(result)
+        self.assertEqual(parsed.hostname, "d.mk.emna.coach.com")
+        self.assertEqual(parsed.path, "/optout/index.php")
+        self.assertEqual(parse_qs(parsed.query)["mcID"], ["2176:sample:ot:contact:1"])
+        self.assertEqual(parse_qs(parsed.query)["email"], ["mailbox+tag@example.com"])
+        self.assertNotIn("jwtS", parse_qs(parsed.query))
+
+    def test_direct_link_replaces_email_and_removes_submission_parameters(self):
+        from urllib.parse import parse_qs, urlsplit
+        result = u.prefill_coach_url(
+            "https://d.mk.emna.coach.com/optout/index.php"
+            "?mcID=sample&email=old%40example.com&confirm=confirm",
+            "mailbox@example.com")
+        query = parse_qs(urlsplit(result).query)
+        self.assertEqual(query["email"], ["mailbox@example.com"])
+        self.assertNotIn("confirm", query)
+
+    def test_unsupported_and_malformed_links_do_not_receive_email(self):
+        import base64
+        import json
+        from urllib.parse import urlencode
+        token = base64.urlsafe_b64encode(json.dumps(
+            {"linkUrl": "https://unrelated.example/optout/index.php?mcID=sample"}
+        ).encode()).decode().rstrip("=")
+        for url in (
+                "https://unrelated.example/?mcID=sample",
+                "http://d.mk.emna.coach.com/optout/index.php?mcID=sample",
+                "https://d.mk.emna.coach.com.evil.example/optout/index.php?mcID=sample",
+                "https://user@d.mk.emna.coach.com/optout/index.php?mcID=sample",
+                "https://d.mk.emna.coach.com:444/optout/index.php?mcID=sample",
+                "https://d.mk.emna.coach.com/optout/coach-na?mcID=sample",
+                "https://d.mk.emna.coach.com/optout/index.php",
+                "https://d.mk.emna.coach.com/optout/index.php?mcID=a&mcID=b",
+                "https://d.mk.emna.coach.com/optout/index.php?mcID=%22%3E",
+                "https://e.mk.emna.coachoutlet.com/c2/sample?jwtP=invalid",
+                "https://e.mk.emna.coachoutlet.com/c2/sample?" + urlencode({"jwtP": token})):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                u.prefill_coach_url(url, "mailbox@example.com")
+        with self.assertRaisesRegex(ValueError, "valid email address"):
+            u.prefill_coach_url(
+                "https://d.mk.emna.coach.com/optout/index.php?mcID=sample", "username")
+
+
 class OneClickTests(unittest.TestCase):
     def test_post_success(self):
         resp = mock.MagicMock()

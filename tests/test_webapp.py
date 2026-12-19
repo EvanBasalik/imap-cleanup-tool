@@ -3,6 +3,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from datetime import date
 from unittest import mock
 
 try:
@@ -40,6 +41,30 @@ class WebApiTests(unittest.TestCase):
         self.assertEqual(sum(1 for p in data["providers"]
                              if p.get("oauth_provider") == "microsoft"), 1)
 
+    def test_background_run_resets_idle_timer_on_success_and_failure(self):
+        import threading
+        from imap_cleanup_tool import webapp
+
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                session = webapp.Session("idle-test", None, "host", 993, "user")
+                session.last_seen = 0
+                touched = threading.Event()
+
+                def touch():
+                    webapp.Session.touch(session)
+                    touched.set()
+
+                def work(_run):
+                    if fail:
+                        raise RuntimeError("test failure")
+
+                with mock.patch.object(session, "touch", side_effect=touch):
+                    run = webapp._start_run(session, "test", work)
+                    self.assertTrue(touched.wait(5))
+                self.assertGreater(session.last_seen, 0)
+                self.assertEqual(run.status, "error" if fail else "done")
+
     def test_index_served(self):
         r = self.client.get("/")
         self.assertEqual(r.status_code, 200)
@@ -64,6 +89,87 @@ class WebApiTests(unittest.TestCase):
     def test_log_without_session_is_rejected(self):
         self.assertEqual(self.client.get("/api/log/nope").status_code, 440)
 
+    def test_coach_link_uses_connected_email_without_submitting(self):
+        from urllib.parse import parse_qs, urlsplit
+        from imap_cleanup_tool import spamstore, unsubscribe, webapp
+        sid = "coach-link-test"
+        webapp._SESSIONS[sid] = webapp.Session(
+            sid, None, "imap.example.com", 993, "mailbox@example.com")
+        try:
+            with mock.patch.object(spamstore, "mark_unsubscribed") as mark, \
+                    mock.patch.object(unsubscribe, "http_one_click") as submit:
+                response = self.client.post("/api/unsubscribe-page", json={
+                    "sid": sid, "url":
+                        "https://d.mk.emna.coach.com/optout/index.php?mcID=sample"})
+                self.assertEqual(response.status_code, 200)
+                query = parse_qs(urlsplit(response.json()["url"]).query)
+                self.assertEqual(query["email"], ["mailbox@example.com"])
+                mark.assert_not_called()
+                submit.assert_not_called()
+                response = self.client.post("/api/unsubscribe-page", json={
+                    "sid": sid, "url": "http://unrelated.example/unsubscribe"})
+                self.assertEqual(response.status_code, 400)
+            self.assertEqual(self.client.post("/api/unsubscribe-page", json={
+                "sid": "nope", "url": "https://unrelated.example/"}).status_code, 440)
+        finally:
+            webapp._SESSIONS.pop(sid, None)
+
+    def test_generic_browser_control_and_auto_submit_are_explicit(self):
+        from imap_cleanup_tool import unsubscribe_browser, webapp
+        sid = "generic-browser-test"
+        webapp._SESSIONS[sid] = webapp.Session(
+            sid, None, "imap.example.com", 993, "mailbox@example.com")
+        job = mock.Mock()
+        job.snapshot.return_value = {"job_id": "job", "status": "opening"}
+        try:
+            with mock.patch.object(unsubscribe_browser, "open_page",
+                                   return_value=job) as open_page:
+                response = self.client.post("/api/unsubscribe-page", json={
+                    "sid": sid, "url": "https://newsletter.example/unsubscribe",
+                    "browser_control": True, "auto_submit": True,
+                    "email_address": "wrong@example.com"})
+                self.assertEqual(response.status_code, 200)
+                open_page.assert_called_once_with(
+                    sid, "https://newsletter.example/unsubscribe",
+                    "mailbox@example.com", True)
+                response = self.client.post("/api/unsubscribe-page", json={
+                    "sid": sid, "url": "https://newsletter.example/unsubscribe",
+                    "auto_submit": True})
+                self.assertEqual(response.status_code, 400)
+                open_page.assert_called_once()
+            with mock.patch.object(unsubscribe_browser, "get_job", return_value=job):
+                response = self.client.get("/api/unsubscribe-page/" + sid + "/job")
+                self.assertEqual(response.status_code, 200)
+            with mock.patch.object(unsubscribe_browser, "get_job", return_value=None):
+                self.assertEqual(self.client.get(
+                    "/api/unsubscribe-page/" + sid + "/other").status_code, 404)
+        finally:
+            webapp._SESSIONS.pop(sid, None)
+
+    def test_spam_list_prefills_only_supported_links(self):
+        from urllib.parse import parse_qs, urlsplit
+        from imap_cleanup_tool import spamstore, webapp
+        sid = "coach-list-test"
+        webapp._SESSIONS[sid] = webapp.Session(
+            sid, None, "imap.example.com", 993, "mailbox@example.com")
+        items = [
+            {"unsub_url": "https://d.mk.emna.coach.com/optout/index.php?mcID=sample"},
+            {"unsub_url": "https://unrelated.example/unsubscribe"},
+        ]
+        try:
+            with mock.patch.object(spamstore, "list_addresses",
+                                   return_value={"items": items}), \
+                    mock.patch.object(spamstore, "count_unsub_email", return_value=0), \
+                    mock.patch.object(notifications, "has_active_profile", return_value=False):
+                response = self.client.get("/api/spam/" + sid)
+                self.assertEqual(response.status_code, 200)
+                rows = response.json()["items"]
+                self.assertEqual(parse_qs(urlsplit(rows[0]["unsub_prefill_url"]).query)["email"],
+                                 ["mailbox@example.com"])
+                self.assertNotIn("unsub_prefill_url", rows[1])
+        finally:
+            webapp._SESSIONS.pop(sid, None)
+
     def test_refresh_folders_without_session_is_rejected(self):
         r = self.client.post("/api/refresh-folders", json={"sid": "nope"})
         self.assertEqual(r.status_code, 440)
@@ -72,6 +178,126 @@ class WebApiTests(unittest.TestCase):
         r = self.client.post("/api/count", json={
             "sid": "nope", "match_mode": "rule", "rule_tree": _RULE})
         self.assertEqual(r.status_code, 440)
+
+    def test_ai_scan_limits_reject_invalid_requests(self):
+        from imap_cleanup_tool import webapp
+        sid = "sid-ai-invalid"
+        webapp._SESSIONS[sid] = webapp.Session(sid, None, "imap.x.com", 993, "u@x.com")
+        try:
+            for fields, expected in (
+                    ({"max_messages": 0}, 422),
+                    ({"max_messages": -1}, 422),
+                    ({"max_messages": 1.5}, 422),
+                    ({"cycle_size": 0}, 422),
+                    ({"start_date": "bad"}, 422),
+                    ({"start_date": "2026-12-12", "end_date": "2026-12-11"}, 400)):
+                with self.subTest(fields=fields), \
+                        mock.patch.object(webapp, "_start_run") as start:
+                    response = self.client.post("/api/ai-report", json={
+                        "sid": sid, "skip_llm": True, **fields})
+                    self.assertEqual(response.status_code, expected)
+                    start.assert_not_called()
+        finally:
+            webapp._SESSIONS.pop(sid, None)
+
+    def test_ai_report_forwards_limits_and_default(self):
+        from imap_cleanup_tool import core, spamstore, webapp
+        sid = "sid-ai-bounds"
+        session = webapp.Session(sid, None, "imap.x.com", 993, "u@x.com")
+        webapp._SESSIONS[sid] = session
+        report = {"folders": ["INBOX"], "senders": [], "flagged_count": 0,
+                  "total_senders": 0}
+
+        def run_sync(sess, kind, work):
+            run = webapp.RunState("test", kind, sess)
+            sess.run = run
+            work(run)
+            run.status = "done"
+            return run
+
+        def build_report(*_args, **kwargs):
+            kwargs["progress"]({
+                "total": 200000, "completed": 50, "downloaded": 50, "cached": 0,
+                "cycle": 1, "cycles": 10, "cycle_size": 20000, "processed": 0})
+            return report
+
+        try:
+            with mock.patch.object(webapp, "_start_run", side_effect=run_sync), \
+                    mock.patch.object(core, "build_ai_report", side_effect=build_report) as build, \
+                    mock.patch("imap_cleanup_tool.headercache.HeaderCache") as cache, \
+                    mock.patch.object(scheduler, "save_ai_report", return_value=Path("report.csv")), \
+                    mock.patch.object(spamstore, "record_from_report"), \
+                    mock.patch.object(notifications, "send_notification", return_value=False):
+                response = self.client.post("/api/ai-report", json={
+                    "sid": sid, "skip_llm": True, "max_messages": 11,
+                    "cycle_size": 5,
+                    "start_date": "2026-12-10", "end_date": "2026-12-11"})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(build.call_args.kwargs["max_messages"], 11)
+                self.assertEqual(build.call_args.kwargs["cycle_size"], 5)
+                self.assertTrue(build.call_args.kwargs["resume_downloads"])
+                self.assertIs(build.call_args.kwargs["cache"], cache.return_value)
+                self.assertEqual(build.call_args.kwargs["start_date"], date(2026, 12, 10))
+                self.assertEqual(build.call_args.kwargs["end_date"], date(2026, 12, 11))
+                response = self.client.post("/api/ai-report", json={
+                    "sid": sid, "skip_llm": True})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(build.call_args.kwargs["max_messages"], 200000)
+                self.assertEqual(build.call_args.kwargs["cycle_size"], 20000)
+                progress = self.client.get("/api/log/" + sid).json()["progress"]
+                self.assertEqual(progress["completed"], 50)
+                self.assertEqual(progress["cycles"], 10)
+        finally:
+            webapp._SESSIONS.pop(sid, None)
+
+    def test_ai_run_passes_scanned_uids_to_delete_and_spam(self):
+        from imap_cleanup_tool import ai, core, spamstore, webapp
+        sid = "sid-ai-actions"
+        session = webapp.Session(sid, None, "imap.x.com", 993, "u@x.com")
+        webapp._SESSIONS[sid] = session
+        report = {"folders": ["INBOX"], "senders": [
+            {"sender": "shop@x.com", "flagged": True}],
+            "flagged_count": 1, "total_senders": 1,
+            "scope_uids": {"INBOX": ["2"]}, "scope_uidvalidity": {"INBOX": "7"}}
+
+        def run_sync(sess, kind, work):
+            run = webapp.RunState("test", kind, sess)
+            work(run)
+            return run
+
+        try:
+            with mock.patch.object(webapp, "_start_run", side_effect=run_sync), \
+                    mock.patch.object(core, "build_ai_report", return_value=report), \
+                    mock.patch.object(core, "process_folder", return_value=1) as delete, \
+                    mock.patch.object(core, "special_folder", return_value="Junk"), \
+                    mock.patch.object(core, "flag_senders_as_spam", return_value=(1, set())) as spam, \
+                    mock.patch.object(llm, "load_model", return_value={"model": "test"}), \
+                    mock.patch.object(ai, "check_model_ready"), \
+                    mock.patch.object(ai, "evaluate", return_value={
+                        "verdicts": {"shop@x.com": {"delete": True}},
+                        "prompt_tokens": 0, "completion_tokens": 0, "cost": 0}) as evaluate, \
+                    mock.patch.object(scheduler, "save_ai_report", return_value=Path("report.csv")), \
+                    mock.patch.object(spamstore, "all_addresses", return_value=[]), \
+                    mock.patch.object(spamstore, "record_from_report"), \
+                    mock.patch.object(notifications, "send_notification", return_value=False):
+                response = self.client.post("/api/ai-run", json={
+                    "sid": sid, "model": "test", "flag_spam": True,
+                    "resume_downloads": False})
+                self.assertEqual(response.status_code, 200)
+                self.assertIsNone(evaluate.call_args.kwargs["resume_account"])
+                for action in (delete, spam):
+                    self.assertEqual(action.call_args.kwargs["uid_scope"], {b"2"})
+                    self.assertEqual(action.call_args.kwargs["scope_uidvalidity"], "7")
+                with mock.patch("imap_cleanup_tool.headercache.HeaderCache"):
+                    response = self.client.post("/api/ai-run", json={
+                        "sid": sid, "model": "test", "flag_spam": True,
+                        "resume_downloads": True})
+                self.assertEqual(response.status_code, 200)
+                import json
+                self.assertEqual(json.loads(evaluate.call_args.kwargs["resume_account"]),
+                                 ["imap.x.com", 993, "u@x.com"])
+        finally:
+            webapp._SESSIONS.pop(sid, None)
 
     def test_adopt_profile_attaches_matching_profile(self):
         from imap_cleanup_tool import webapp
@@ -408,6 +634,9 @@ class WebApiTests(unittest.TestCase):
                 r = self.client.post("/api/jobs", json={
                     "name": "aij", "profile": "pf", "ai_cleanup": True,
                     "ai_model": "gpt", "ai_threshold": 7, "ai_sample": 3,
+                    "ai_max_messages": 123,
+                    "ai_cycle_size": 50, "ai_resume_downloads": False,
+                    "ai_start_date": "2026-12-10", "ai_end_date": "2026-12-11",
                     "kind": "daily", "time": "03:00"})
                 self.assertEqual(r.status_code, 200)
                 j = next(x for x in self.client.get("/api/jobs").json()["jobs"]
@@ -416,6 +645,12 @@ class WebApiTests(unittest.TestCase):
                 self.assertIn("--ai-model", j["args"])
                 self.assertIn("gpt", j["args"])
                 self.assertNotIn("--targets", j["args"])
+                for flag, value in (("--ai-max-messages", "123"),
+                                    ("--ai-cycle-size", "50"),
+                                    ("--ai-start-date", "2026-12-10"),
+                                    ("--ai-end-date", "2026-12-11")):
+                    self.assertEqual(j["args"][j["args"].index(flag) + 1], value)
+                self.assertIn("--ai-no-resume", j["args"])
 
                 # report-only + skip-llm: heuristic only, no model, report-only flag
                 r2 = self.client.post("/api/jobs", json={

@@ -46,6 +46,7 @@ dependencies = []
 web = ["fastapi>=0.110", "uvicorn[standard]>=0.27", "cryptography>=42"]
 # AI Cleanup: LLM access via litellm (cloud or local). Optional; imported lazily.
 ai = ["litellm>=1.0", "cryptography>=42"]
+browser = ["playwright>=1.40"]
 # Tools for development and packaging.
 dev = ["pylint", "build", "twine"]
 

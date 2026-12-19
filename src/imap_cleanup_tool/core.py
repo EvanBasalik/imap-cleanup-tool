@@ -8,6 +8,7 @@ long operation can be cancelled cooperatively at the next safe checkpoint.
 from __future__ import annotations
 
 import csv
+import heapq
 import imaplib
 import logging
 import mailbox
@@ -15,17 +16,18 @@ import os
 import re
 import tempfile
 from collections.abc import Callable
-from datetime import datetime
+from datetime import date, datetime, timedelta, timezone
 from email import message_from_string
 from email.header import decode_header, make_header
-from email.utils import parseaddr
+from email.utils import parseaddr, parsedate_to_datetime
 
-from .rules import RuleError
+from .rules import RuleError, _imap_date
 from .targets import sender_matches
 
 UID_CHUNK_SIZE = 500
 GMAIL_STORE_CAP = 200  # Gmail chokes on large STORE commands.
 AI_FETCH_CHUNK = 50    # AI report header fetches: small batches = visible progress.
+IMAP_MAX_LINE = 64 * 1024 * 1024
 
 logger = logging.getLogger("imap_cleanup_tool")
 
@@ -92,6 +94,17 @@ def _extract_uid(meta: bytes) -> bytes | None:
 # --------------------------------------------------------------------------- #
 # Connection
 # --------------------------------------------------------------------------- #
+class _IMAP4_SSL(imaplib.IMAP4_SSL):
+    """Read response lines up to 64 MiB for large mailboxes."""
+
+    def readline(self) -> bytes:
+        """Read one response line with a bounded size."""
+        line = self.file.readline(IMAP_MAX_LINE + 1)
+        if len(line) > IMAP_MAX_LINE:
+            raise self.error("IMAP response line exceeds the 64 MiB limit.")
+        return line
+
+
 def _login(conn: imaplib.IMAP4_SSL, user: str, password: str) -> None:
     """Log in, tolerating non-ASCII credentials.
 
@@ -117,13 +130,13 @@ def connect(host: str, port: int, user: str, password: str,
             timeout: int = 120) -> imaplib.IMAP4_SSL:
     """Open an SSL IMAP connection and log in. Raises on failure."""
     logger.info("Connecting to %s:%d (timeout %ds) ...", host, port, timeout)
-    conn = imaplib.IMAP4_SSL(host, port, timeout=timeout)
+    conn = _IMAP4_SSL(host, port, timeout=timeout)
     _login(conn, user, password)
     logger.info("Logged in as %s.", user)
     return conn
 
 
-def _search_from(conn: imaplib.IMAP4_SSL, term: str):
+def _search_from(conn: imaplib.IMAP4_SSL, term: str, criteria=()):
     """``UID SEARCH FROM <term>``, tolerant of non-ASCII sender addresses.
 
     imaplib encodes SEARCH arguments as ASCII, so a sender with a non-ASCII
@@ -133,10 +146,10 @@ def _search_from(conn: imaplib.IMAP4_SSL, term: str):
     so a failure can never leak a stray literal into the next command.
     """
     if term.isascii():
-        return conn.uid("SEARCH", None, "FROM", f'"{term}"')
+        return conn.uid("SEARCH", None, *criteria, "FROM", f'"{term}"')
     conn.literal = term.encode("utf-8")
     try:
-        return conn.uid("SEARCH", "CHARSET", "UTF-8", "FROM")
+        return conn.uid("SEARCH", "CHARSET", "UTF-8", *criteria, "FROM")
     finally:
         conn.literal = None
 
@@ -150,7 +163,7 @@ def connect_oauth(host: str, port: int, user: str, access_token: str,
     """
     logger.info("Connecting to %s:%d (timeout %ds, XOAUTH2) ...",
                 host, port, timeout)
-    conn = imaplib.IMAP4_SSL(host, port, timeout=timeout)
+    conn = _IMAP4_SSL(host, port, timeout=timeout)
     sasl = f"user={user}\x01auth=Bearer {access_token}\x01\x01".encode("utf-8")
     conn.authenticate("XOAUTH2", lambda _challenge: sasl)
     logger.info("Logged in as %s (OAuth2).", user)
@@ -375,7 +388,9 @@ def list_senders(conn: imaplib.IMAP4_SSL, folder: str,
 # --------------------------------------------------------------------------- #
 def search_targets(conn: imaplib.IMAP4_SSL, addresses: set[str],
                    domains: set[str], exact_domains: set[str] | None = None,
-                   should_stop: StopCheck | None = None) -> set[bytes]:
+                   should_stop: StopCheck | None = None, *,
+                   criteria=(), uid_scope: set[bytes] | None = None,
+                   strict: bool = False) -> set[bytes]:
     """Find UIDs by sender using one IMAP 'SEARCH FROM' per target term.
 
     Note: server-side SEARCH FROM is a substring match, so the exact-domain
@@ -384,18 +399,30 @@ def search_targets(conn: imaplib.IMAP4_SSL, addresses: set[str],
     found: set[bytes] = set()
     terms = sorted(addresses | domains | (exact_domains or set()))
     total = len(terms)
+    ordered = sorted(uid_scope, key=int) if uid_scope is not None else []
+    chunks = [None] if uid_scope is None else [
+        ordered[i:i + UID_CHUNK_SIZE]
+        for i in range(0, len(ordered), UID_CHUNK_SIZE)]
     logger.info("Searching server-side for %d sender term(s) ...", total)
     for num, term in enumerate(terms, start=1):
         _check_stop(should_stop)
         logger.info("  [%d/%d] SEARCH FROM %r ...", num, total, term)
-        status, data = _search_from(conn, term)
-        if status != "OK":
-            logger.warning("SEARCH FROM %r failed.", term)
-            continue
-        uids = data[0].split() if data and data[0] else []
-        if uids:
-            found.update(uids)
-            logger.info("      -> %d match(es)", len(uids))
+        for chunk in chunks:
+            _check_stop(should_stop)
+            scoped = (*criteria, "UID", b",".join(chunk)) if chunk else criteria
+            status, data = _search_from(conn, term, scoped)
+            if status != "OK":
+                if strict:
+                    raise RuntimeError(
+                        "The mail server could not search the selected date range.")
+                logger.warning("SEARCH FROM %r failed.", term)
+                continue
+            uids = set(data[0].split()) if data and data[0] else set()
+            if uid_scope is not None:
+                uids &= uid_scope
+            if uids:
+                found.update(uids)
+                logger.info("      -> %d match(es)", len(uids))
     return found
 
 
@@ -726,7 +753,9 @@ def flag_senders_as_spam(conn: imaplib.IMAP4_SSL, folder: str,
                          per_sender: int | None = 1, *,
                          dry_run: bool = False,
                          batch_size: int = UID_CHUNK_SIZE,
-                         should_stop: StopCheck | None = None) -> tuple[int, set]:
+                         should_stop: StopCheck | None = None,
+                         uid_scope: set[bytes] | None = None,
+                         scope_uidvalidity: str = "") -> tuple[int, set]:
     """Move message(s) from each sender into ``junk`` (the "report spam" signal).
 
     ``per_sender`` caps how many of each sender's (newest) messages to move;
@@ -740,12 +769,19 @@ def flag_senders_as_spam(conn: imaplib.IMAP4_SSL, folder: str,
     if status != "OK":
         logger.warning("Cannot open %r - skipping spam-flagging.", folder)
         return 0, set()
+    if scope_uidvalidity and _read_uidvalidity(conn) != scope_uidvalidity:
+        raise RuntimeError("The folder changed during the scan. Reconnect and retry.")
     moved = 0
     hit: set[str] = set()
     for addr in sorted(a for a in addresses if a):
         _check_stop(should_stop)
-        status, data = _search_from(conn, addr)
-        uids = data[0].split() if status == "OK" and data and data[0] else []
+        if uid_scope is not None:
+            uids = list(search_targets(conn, {addr}, set(),
+                                       should_stop=should_stop,
+                                       uid_scope=uid_scope, strict=True))
+        else:
+            status, data = _search_from(conn, addr)
+            uids = data[0].split() if status == "OK" and data and data[0] else []
         if not uids:
             continue
         hit.add(addr)
@@ -793,7 +829,8 @@ def _uid_from_meta(meta: bytes) -> str:
 
 
 def _fetch_flags(conn: imaplib.IMAP4_SSL, uids: list[bytes],
-                 should_stop: StopCheck | None) -> dict[str, bool]:
+                 should_stop: StopCheck | None, *, strict: bool = False
+                 ) -> dict[str, bool]:
     """Fetch just the \\Seen flag per UID (cheap - no header download)."""
     seen: dict[str, bool] = {}
     step = max(1, AI_FETCH_CHUNK * 4)        # flags-only -> larger batches are fine
@@ -801,6 +838,8 @@ def _fetch_flags(conn: imaplib.IMAP4_SSL, uids: list[bytes],
         _check_stop(should_stop)
         chunk = uids[i:i + step]
         status, data = conn.uid("FETCH", b",".join(chunk), "(UID FLAGS)")
+        if status != "OK" and strict:
+            raise RuntimeError("The mail server could not read message flags.")
         if status != "OK" or not data:
             continue
         for part in data:
@@ -816,7 +855,8 @@ def _fetch_flags(conn: imaplib.IMAP4_SSL, uids: list[bytes],
 def _fetch_sender_meta(conn: imaplib.IMAP4_SSL, uids: list[bytes],
                        batch_size: int, should_stop: StopCheck | None,
                        *, cache=None, account: str = "", folder: str = "",
-                       uidvalidity: str = ""):
+                       uidvalidity: str = "", require_cache: bool = False,
+                       on_download: Callable[[int], None] | None = None):
     """Yield (sender, date_header, seen, has_unsub, is_bulk, subject) per message.
 
     When ``cache`` is given (a headercache.HeaderCache) and ``uidvalidity`` is
@@ -835,30 +875,42 @@ def _fetch_sender_meta(conn: imaplib.IMAP4_SSL, uids: list[bytes],
     total = len(uids)
 
     use_cache = cache is not None and bool(uidvalidity)
+    if require_cache and not use_cache:
+        raise ValueError("Resume downloads needs a local header cache.")
     cached: dict[str, dict] = {}
     if use_cache:
         try:
             cached = cache.get(account, folder, uidvalidity,
                                [u.decode() for u in uids])
-        except Exception:  # pylint: disable=broad-exception-caught
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            if require_cache or on_download:
+                raise RuntimeError(
+                    "The local header cache could not read saved headers.") from exc
+            logger.warning("The local header cache could not read saved headers: %s", exc)
             cached = {}
     if cached:
         logger.info("  %d/%d header(s) from local cache; fetching %d new.",
                     len(cached), total, total - len(cached))
 
     missing = [u for u in uids if u.decode() not in cached]
-    new_rows: dict[str, dict] = {}
     done = 0
     for i in range(0, len(missing), batch_size):
         _check_stop(should_stop)
         chunk = missing[i:i + batch_size]
         status, data = conn.uid("FETCH", b",".join(chunk), fields)
-        done += len(chunk)
-        logger.info("  fetched headers %d/%d ...", done, len(missing))
-        if status != "OK" or not data:
-            continue
-        for part in data:
+        if status != "OK":
+            raise RuntimeError("The mail server could not download message headers.")
+        new_rows: dict[str, dict] = {}
+        items = {}
+        requested = {u.decode() for u in chunk}
+        for part in data or []:
             if not (isinstance(part, tuple) and len(part) >= 2 and part[1]):
+                continue
+            uid = _uid_from_meta(part[0])
+            if not uid:
+                raise RuntimeError(
+                    "The mail server returned a header without a valid message identifier.")
+            if uid not in requested:
                 continue
             seen = _seen_from_meta(part[0])
             msg = message_from_string(part[1].decode(errors="replace"))
@@ -870,30 +922,160 @@ def _fetch_sender_meta(conn: imaplib.IMAP4_SSL, uids: list[bytes],
             unsub = bool(unsub_value)
             bulk = "bulk" in (msg.get("Precedence", "").lower())
             subject = decode_mime_header(msg.get("Subject", ""))
-            uid = _uid_from_meta(part[0])
-            if use_cache and uid:
+            if use_cache:
                 new_rows[uid] = {"sender": sender, "date_h": date_h,
                                  "unsub": unsub, "bulk": bulk, "subject": subject,
                                  "from_header": from_h, "unsub_value": unsub_value,
                                  "unsub_post": unsub_post}
-            yield (sender, date_h, seen, unsub, bulk, subject, unsub_value,
-                   unsub_post)
-
-    if use_cache and new_rows:
-        try:
-            cache.put(account, folder, uidvalidity, new_rows)
-        except Exception:  # pylint: disable=broad-exception-caught
-            pass
+            items[uid] = (sender, date_h, seen, unsub, bulk, subject,
+                          unsub_value, unsub_post)
+        if use_cache and new_rows:
+            try:
+                cache.put(account, folder, uidvalidity, new_rows)
+            except Exception as exc:  # pylint: disable=broad-exception-caught
+                if require_cache:
+                    raise RuntimeError(
+                        "The local header cache could not save downloaded headers.") from exc
+                logger.warning(
+                    "The local header cache could not save downloaded headers: %s", exc)
+        done += len(items)
+        if on_download:
+            on_download(len(items))
+        else:
+            logger.info("  fetched headers %d/%d ...", done, len(missing))
+        yield from items.values()
 
     if cached:
         cached_uids = [u for u in uids if u.decode() in cached]
-        seen_map = _fetch_flags(conn, cached_uids, should_stop)
+        seen_map = _fetch_flags(conn, cached_uids, should_stop, strict=require_cache)
         for u in cached_uids:
             uid = u.decode()
             c = cached[uid]
             yield (c["sender"], c["date_h"], seen_map.get(uid, False),
                    c["unsub"], c["bulk"], c["subject"],
                    c.get("unsub_value", ""), c.get("unsub_post", ""))
+
+
+def validate_ai_limits(max_messages: int | None, start_date: date | None,
+                       end_date: date | None, cycle_size: int = 20000) -> None:
+    if max_messages is not None and (
+            isinstance(max_messages, bool) or not isinstance(max_messages, int)
+            or max_messages < 1):
+        raise ValueError("Maximum messages must be a positive integer.")
+    if start_date and end_date and start_date > end_date:
+        raise ValueError("Start date must not follow end date.")
+    if isinstance(cycle_size, bool) or not isinstance(cycle_size, int) or cycle_size < 1:
+        raise ValueError("Messages per cycle must be a positive integer.")
+
+
+def _select_ai_uids(conn: imaplib.IMAP4_SSL, folders: list[str],
+                    max_messages: int | None, start_date: date | None,
+                    end_date: date | None, addresses: set[str] | None,
+                    domains: set[str] | None, exact_domains: set[str] | None,
+                    search_argument: str | None, should_stop: StopCheck | None
+                    ) -> tuple[dict[str, list[bytes]], dict[str, str]]:
+    lower = start_date or date.min
+    reference = end_date or date.today()
+    days = 30
+
+    def search(since):
+        criteria = []
+        if since > date.min:
+            criteria += ["SINCE", _imap_date(since.isoformat())]
+        if end_date and end_date < date.max:
+            criteria += ["BEFORE", _imap_date(
+                (end_date + timedelta(days=1)).isoformat())]
+        result, validities = {}, {}
+        logger.info("AI scan: finding messages since %s across %d folders.",
+                    since, len(folders))
+        for folder in folders:
+            _check_stop(should_stop)
+            status, _ = conn.select(_quote_mailbox(folder), readonly=True)
+            if status != "OK":
+                raise RuntimeError(f"Cannot open folder {folder!r}.")
+            validities[folder] = _read_uidvalidity(conn)
+            if addresses or domains or exact_domains:
+                uids = search_targets(
+                    conn, addresses or set(), domains or set(),
+                    exact_domains or set(), should_stop,
+                    criteria=criteria, strict=True)
+            else:
+                rule = f"({search_argument})" if search_argument else "ALL"
+                if not rule.isascii():
+                    raise RuleError("Use ASCII characters in the AI search rule.")
+                status, data = conn.uid("SEARCH", None, *criteria, rule)
+                if status != "OK":
+                    raise RuntimeError(
+                        "The mail server could not search the selected date range.")
+                uids = set(data[0].split()) if data and data[0] else set()
+            result[folder] = sorted(uids, key=int)
+        return result, validities
+
+    if max_messages is None:
+        return search(lower)
+    while True:
+        since = date.fromordinal(max(lower.toordinal(),
+                                     reference.toordinal() - days))
+        candidates, validities = search(since)
+        total = sum(map(len, candidates.values()))
+        if total >= max_messages or since == lower:
+            break
+        days *= 4
+    if total < max_messages or (total == max_messages and since == lower):
+        return candidates, validities
+    # Include two more days because IMAP date searches ignore time zones.
+    expanded = date.fromordinal(max(lower.toordinal(), since.toordinal() - 2))
+    if expanded < since:
+        candidates, validities = search(expanded)
+    logger.info("AI scan: reading dates for %d candidate messages.",
+                sum(map(len, candidates.values())))
+
+    def dated_messages():
+        for folder, uids in candidates.items():
+            _check_stop(should_stop)
+            status, _ = conn.select(_quote_mailbox(folder), readonly=True)
+            if status != "OK":
+                raise RuntimeError(f"Cannot open folder {folder!r}.")
+            if validities[folder] and (
+                    _read_uidvalidity(conn) != validities[folder]):
+                raise RuntimeError(
+                    "The folder changed during the scan. Reconnect and retry.")
+            for i in range(0, len(uids), UID_CHUNK_SIZE):
+                _check_stop(should_stop)
+                chunk = uids[i:i + UID_CHUNK_SIZE]
+                status, data = conn.uid("FETCH", b",".join(chunk),
+                                        "(UID INTERNALDATE)")
+                if status != "OK":
+                    raise RuntimeError(
+                        "The mail server could not return message dates.")
+                requested = set(chunk)
+                for part in data or []:
+                    meta = part[0] if isinstance(part, tuple) else part
+                    if not isinstance(meta, bytes):
+                        continue
+                    uid = _uid_from_meta(meta).encode()
+                    if uid not in requested:
+                        continue
+                    match = re.search(rb'INTERNALDATE "([^"]+)"', meta)
+                    if not match:
+                        raise RuntimeError(
+                            "The mail server returned an invalid message date.")
+                    try:
+                        received = parsedate_to_datetime(
+                            match[1].decode("ascii").replace("-", " ", 2))
+                        if received.tzinfo is None and match[1].endswith(b" -0000"):
+                            received = received.replace(tzinfo=timezone.utc)
+                        if received.tzinfo is None:
+                            raise ValueError
+                    except (ValueError, TypeError, UnicodeError) as exc:
+                        raise RuntimeError(
+                            "The mail server returned an invalid message date.") from exc
+                    yield received, folder, int(uid)
+
+    selected = {folder: [] for folder in folders}
+    for _received, folder, uid in heapq.nlargest(max_messages, dated_messages()):
+        selected[folder].append(str(uid).encode())
+    return selected, validities
 
 
 def build_ai_report(conn: imaplib.IMAP4_SSL, folders: list[str], *,
@@ -906,7 +1088,12 @@ def build_ai_report(conn: imaplib.IMAP4_SSL, folders: list[str], *,
                     search_argument: str | None = None,
                     batch_size: int = UID_CHUNK_SIZE,
                     should_stop: StopCheck | None = None,
-                    cache=None, account: str = "") -> dict:
+                    cache=None, account: str = "",
+                    max_messages: int | None = None,
+                    start_date: date | None = None,
+                    end_date: date | None = None,
+                    cycle_size: int = 20000, resume_downloads: bool = False,
+                    progress: Callable[[dict[str, int]], None] | None = None) -> dict:
     """Aggregate messages by sender and compute a 0-10 heuristic spam score.
 
     Scope: if a ``search_argument`` (rule) or ``addresses``/``domains`` (target
@@ -915,27 +1102,115 @@ def build_ai_report(conn: imaplib.IMAP4_SSL, folders: list[str], *,
     scoring >= ``threshold`` are flagged and carry a small sample of subjects.
     Local-only: no network, no LLM.
     """
+    validate_ai_limits(max_messages, start_date, end_date, cycle_size)
+    if resume_downloads and cache is None:
+        raise ValueError("Resume downloads needs a local header cache.")
+    folders = list(dict.fromkeys(
+        "INBOX" if folder.upper() == "INBOX" else folder for folder in folders))
+    scope_uids = None
+    validities = {}
+    if (max_messages is not None or start_date or end_date
+            or resume_downloads or progress is not None):
+        scope_uids, validities = _select_ai_uids(
+            conn, folders, max_messages, start_date, end_date,
+            addresses, domains, exact_domains, search_argument, should_stop)
+        logger.info("AI scan: selected %d messages across all folders.",
+                    sum(map(len, scope_uids.values())))
+    total = sum(map(len, scope_uids.values())) if scope_uids is not None else 0
+    cached_total = 0
+    if cache is not None and scope_uids is not None:
+        for folder, uids in scope_uids.items():
+            _check_stop(should_stop)
+            validity = validities.get(folder, "")
+            if uids and resume_downloads and not validity:
+                raise RuntimeError(
+                    "The mail server did not return UIDVALIDITY. "
+                    "Resume downloads cannot continue.")
+            if validity:
+                cached_total += len(cache.cached_uids(
+                    account, folder, validity, [u.decode() for u in uids]))
+    downloaded = 0
+    processed = 0
+    cycle_count = max(1, (total + cycle_size - 1) // cycle_size)
+
+    def publish(cycle):
+        state = {"total": total, "completed": cached_total + downloaded,
+                 "downloaded": downloaded, "cached": cached_total,
+                 "cycle": min(cycle, cycle_count), "cycles": cycle_count,
+                 "cycle_size": cycle_size, "processed": processed}
+        if progress:
+            progress(state)
+        return state
+
+    if scope_uids is not None:
+        publish(1)
+
+    def cycle_meta(uids, folder, uidvalidity):
+        nonlocal downloaded, processed
+        if scope_uids is None:
+            yield from _fetch_sender_meta(
+                conn, uids, batch_size, should_stop, cache=cache,
+                account=account, folder=folder, uidvalidity=uidvalidity)
+            return
+        offset = 0
+        while offset < len(uids):
+            _check_stop(should_stop)
+            cycle = processed // cycle_size + 1
+            take = min(cycle_size - processed % cycle_size, len(uids) - offset)
+            publish(cycle)
+
+            def downloaded_batch(count):
+                nonlocal downloaded
+                downloaded += count
+                publish(cycle)
+                logger.info("AI downloads: %d/%d headers ready, "
+                            "%d downloaded now, %d reused.",
+                            cached_total + downloaded, total, downloaded, cached_total)
+
+            yield from _fetch_sender_meta(
+                conn, uids[offset:offset + take], batch_size, should_stop,
+                cache=cache, account=account, folder=folder,
+                uidvalidity=uidvalidity, require_cache=resume_downloads,
+                on_download=downloaded_batch)
+            processed += take
+            offset += take
+            publish(cycle)
+            if processed % cycle_size == 0 or processed == total:
+                logger.info("AI download cycle %d/%d: %d messages ready out of %d.",
+                            cycle, cycle_count, cached_total + downloaded, total)
     weights = {**DEFAULT_WEIGHTS, **(weights or {})}
     exclude = {e.strip().lower() for e in (exclude or set()) if e.strip()}
     has_filter = bool(search_argument or addresses or domains or exact_domains)
     agg: dict[str, dict] = {}
     for folder in folders:
+        _check_stop(should_stop)
+        if scope_uids is not None and not scope_uids[folder]:
+            continue
         status, _ = conn.select(_quote_mailbox(folder), readonly=True)
         if status != "OK":
+            if scope_uids is not None:
+                raise RuntimeError(f"Cannot open folder {folder!r}.")
             logger.warning("Cannot open %r - skipping.", folder)
             continue
+        uidvalidity = _read_uidvalidity(conn) if (
+            cache is not None or validities.get(folder)) else ""
+        if validities.get(folder) and uidvalidity != validities[folder]:
+            raise RuntimeError(
+                "The folder changed during the scan. Reconnect and retry.")
         # UIDVALIDITY pins the cache to this exact UID numbering; if the server
         # ever renumbers, the old cached rows for this folder are stale -> purge.
-        uidvalidity = ""
         if cache is not None:
             try:
-                uv = conn.response("UIDVALIDITY")[1]
-                uidvalidity = (uv[0].decode() if uv and uv[0] else "")
                 if uidvalidity:
                     cache.purge_other(account, folder, uidvalidity)
-            except Exception:  # pylint: disable=broad-exception-caught
+            except Exception as exc:  # pylint: disable=broad-exception-caught
+                if resume_downloads:
+                    raise RuntimeError(
+                        "The local header cache could not read saved headers.") from exc
                 uidvalidity = ""
-        if search_argument:
+        if scope_uids is not None:
+            uids = scope_uids[folder]
+        elif search_argument:
             uids = sorted(search_rule(conn, search_argument), key=int)
         elif addresses or domains or exact_domains:
             uids = sorted(search_targets(conn, addresses or set(),
@@ -947,9 +1222,7 @@ def build_ai_report(conn: imaplib.IMAP4_SSL, folders: list[str], *,
         logger.info("AI report: scanning %d message(s) in %r (%s) ...",
                     len(uids), folder, "filtered" if has_filter else "whole folder")
         for (sender, date_h, seen, unsub, bulk, subject, unsub_value,
-                unsub_post) in _fetch_sender_meta(
-                conn, uids, batch_size, should_stop, cache=cache,
-                account=account, folder=folder, uidvalidity=uidvalidity):
+                unsub_post) in cycle_meta(uids, folder, uidvalidity):
             if sender.lower() in exclude:
                 continue
             s = agg.setdefault(sender, {"count": 0, "unread": 0, "unsub": False,
@@ -1006,7 +1279,16 @@ def build_ai_report(conn: imaplib.IMAP4_SSL, folders: list[str], *,
     return {"folders": folders, "threshold": threshold, "sample_size": sample_size,
             "weights": weights, "total_senders": len(senders),
             "flagged_count": len(flagged), "flagged_messages": flagged_messages,
-            "senders": senders}
+            "senders": senders,
+            "max_messages": max_messages,
+            "start_date": start_date.isoformat() if start_date else None,
+            "end_date": end_date.isoformat() if end_date else None,
+            "scope_uids": ({f: [u.decode() for u in us]
+                            for f, us in scope_uids.items()}
+                           if scope_uids is not None else None),
+            "scope_uidvalidity": validities, "cycle_size": cycle_size,
+            "resume_downloads": resume_downloads,
+            "download_progress": publish(cycle_count) if scope_uids is not None else None}
 
 
 def ai_report_csv(report: dict) -> str:
@@ -1368,7 +1650,9 @@ def process_folder(conn: imaplib.IMAP4_SSL, folder: str, *,
                    count_only: bool = False,
                    should_stop: StopCheck | None = None,
                    cache=None, account: str = "",
-                   exclude: set[str] | None = None) -> int:
+                   exclude: set[str] | None = None,
+                   uid_scope: set[bytes] | None = None,
+                   scope_uidvalidity: str = "") -> int:
     """Scan one folder and act on matching messages. Returns count acted on.
 
     The action is delete (default), Gmail-trash (``gmail_trash``), or **move**
@@ -1394,14 +1678,18 @@ def process_folder(conn: imaplib.IMAP4_SSL, folder: str, *,
     if status != "OK":
         logger.error("Cannot open folder %r - skipping.", folder)
         return 0
-    uidvalidity = _read_uidvalidity(conn) if cache is not None else ""
+    uidvalidity = _read_uidvalidity(conn) if (
+        cache is not None or scope_uidvalidity) else ""
+    if scope_uidvalidity and uidvalidity != scope_uidvalidity:
+        raise RuntimeError("The folder changed during the scan. Reconnect and retry.")
 
     if search_argument:
         matched = sorted(search_rule(conn, search_argument), key=int)
     elif scan_mode == "search":
         matched = sorted(search_targets(conn, addresses or set(),
                                         domains or set(), exact_domains or set(),
-                                        should_stop),
+                                        should_stop, uid_scope=uid_scope,
+                                        strict=uid_scope is not None),
                          key=int)
     else:
         status, data = conn.uid("SEARCH", None, "ALL")
@@ -1421,6 +1709,8 @@ def process_folder(conn: imaplib.IMAP4_SSL, folder: str, *,
                 matched.append(uid)
                 logger.info("  MATCH  uid=%s  <%s>", uid.decode(), sender)
 
+    if uid_scope is not None:
+        matched = [uid for uid in matched if uid in uid_scope]
     matched = _apply_exclude(conn, matched, exclude, should_stop)
     if not matched:
         logger.info("No matching messages in %r.", folder)

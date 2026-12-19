@@ -10,7 +10,9 @@ ever renumbers - folder recreated, mailbox migrated, ...), so the key includes i
 a changed ``UIDVALIDITY`` makes the old rows for that folder unusable and they are
 purged. The cache is **per account** (host+user), so different mailboxes never mix.
 
-This is **opt-in per connection profile** ("Enable local cache"). The volatile
+This is **opt-in per connection profile** ("Enable local cache").
+Resume downloads also enables the cache for AI scans.
+The volatile
 ``\\Seen`` flag is NOT cached - callers re-read it cheaply each time so the unread
 count stays accurate. Stdlib only (``sqlite3``); no third-party deps.
 """
@@ -125,6 +127,25 @@ class HeaderCache:
                         "unsub_value": r["unsub_value"] or "",
                         "unsub_post": r["unsub_post"] or ""}
             return out
+        finally:
+            conn.close()
+
+    def cached_uids(self, account: str, folder: str, uidvalidity: str,
+                    uids: list[str]) -> set[str]:
+        folder = canon_folder(folder)
+        conn = self._connect()
+        try:
+            found = set()
+            for i in range(0, len(uids), 400):
+                chunk = uids[i:i + 400]
+                placeholders = ",".join("?" * len(chunk))
+                rows = conn.execute(
+                    "SELECT uid FROM headers WHERE account=? AND folder=? "
+                    "AND uidvalidity=? AND date_h IS NOT NULL "
+                    f"AND uid IN ({placeholders})",
+                    (account, folder, uidvalidity, *chunk))
+                found.update(row["uid"] for row in rows)
+            return found
         finally:
             conn.close()
 

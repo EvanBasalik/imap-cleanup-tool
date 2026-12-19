@@ -471,6 +471,35 @@ tailwind.config = { theme: { extend: {
           <span class="tip"><span class="ic">i</span><span class="bub">How many example subjects per flagged sender go into the report (and to the LLM). Default 5.</span></span>
           <input id="aiSample" type="number" min="1" max="50" value="5" class="field mt-1">
         </label>
+        <label class="text-xs text-muted block">Maximum messages
+          <input id="aiMaxMessages" type="number" min="1" step="1" value="200000" required class="field mt-1">
+        </label>
+        <p class="text-[11px] text-muted">Scan the newest messages across all selected folders.
+          The default total is 200,000 messages across all selected folders.</p>
+        <label class="text-xs text-muted block">Messages per cycle
+          <input id="aiCycleSize" type="number" min="1" step="1" value="20000" required class="field mt-1">
+        </label>
+        <label class="flex items-center gap-1.5 text-[11px] text-muted cursor-pointer">
+          <input id="aiResumeDownloads" type="checkbox" checked>
+          <span>Resume downloads (save headers and LLM batches locally)</span>
+        </label>
+        <p class="text-[11px] text-muted">Resume downloads saves each completed request.
+          Completed LLM batches also remain on disk.
+          Reconnect and run AI Cleanup again to reuse matching batches.
+          A later run reuses saved headers within the selected date range and filters.
+          One combined AI report follows all cycles.
+          With Resume downloads off, the profile still controls local caching.</p>
+        <div class="grid grid-cols-2 gap-2">
+          <label class="text-xs text-muted block">Start date
+            <input id="aiStartDate" type="date" class="field mt-1">
+          </label>
+          <label class="text-xs text-muted block">End date
+            <input id="aiEndDate" type="date" class="field mt-1">
+          </label>
+        </div>
+        <p class="text-[11px] text-muted">Dates use the received date on the mail server and include both days.
+          Leave a date blank for an open range.
+          These limits also restrict deletions and spam moves.</p>
         <details class="text-xs text-muted">
           <summary class="cursor-pointer hover:text-cream">Advanced: scoring weights (calibrated)</summary>
           <p class="text-[11px] text-muted mt-2 mb-1">These weights drive the <b>heuristic</b> spam score (the local analysis that runs before any LLM). You can change them, but they were <b>calibrated through testing</b> - it is recommended to <b>leave the default values</b> unless you know what you are tuning.</p>
@@ -514,6 +543,11 @@ tailwind.config = { theme: { extend: {
     <div class="flex items-center justify-between mb-2">
       <h2 class="font-display font-semibold text-brand-light">Log</h2>
       <button id="btnClear" class="text-xs text-muted hover:text-cream">clear</button>
+    </div>
+    <div id="aiDownloadProgress" class="hidden border border-line rounded-lg p-3 mb-2 text-xs text-muted" role="status" aria-live="polite">
+      <div class="font-semibold text-cream mb-1">Download progress</div>
+      <p id="aiDownloadText"></p>
+      <progress id="aiDownloadBar" class="w-full mt-2" max="1" value="0" aria-label="Headers ready"></progress>
     </div>
     <pre id="log" class="console text-[12.5px] leading-relaxed bg-ink border border-line rounded-lg p-3 h-64 overflow-auto whitespace-pre-wrap text-[#c4c8d4]"></pre>
   </section>
@@ -894,6 +928,15 @@ tailwind.config = { theme: { extend: {
       <label class="flex items-center gap-1 text-xs text-muted">score <input id="spamAddScore" type="number" min="0" max="10" step="0.1" value="10" class="field text-sm" style="max-width:4.5rem" title="Heuristic score 0-10 stored with this address (used by the score filter)"></label>
       <button id="spamAddBtn" type="button" class="px-3 py-1.5 rounded-lg border border-brand/60 bg-panel2 text-cream hover:border-brand text-sm">Add</button>
       <span class="text-[11px] text-muted">manual entries can be loaded into a Target list by score</span>
+    </div>
+    <div class="flex items-center gap-2 flex-wrap mb-3">
+      <label for="unsubPageUrl" class="text-xs text-muted">Unsubscribe link</label>
+      <input id="unsubPageUrl" type="url" class="field text-sm flex-1" placeholder="Paste an unsubscribe URL from the email footer.">
+      <button id="unsubPageOpen" type="button" class="px-3 py-1.5 rounded-lg border border-brand/60 bg-panel2 text-cream hover:border-brand text-sm">Open unsubscribe page</button>
+      <label class="flex items-center gap-1 text-xs text-muted"><input id="unsubBrowserControl" type="checkbox">Browser control (Playwright)</label>
+      <label class="flex items-center gap-1 text-xs text-muted"><input id="unsubAutoSubmit" type="checkbox" disabled>Submit the unsubscribe form automatically</label>
+      <p class="w-full text-xs text-muted">Browser control opens a separate browser window. It uses your connected mailbox address.
+        Login pages, CAPTCHA, and unclear forms need manual action.</p>
     </div>
     <div class="flex items-center gap-2 flex-wrap mb-3">
       <label class="flex items-center gap-1.5 text-xs text-muted"><input id="spamSelectAll" type="checkbox"> Select all (this page)</label>
@@ -1533,11 +1576,24 @@ function setBusy(busy){
 }
 function pollDelay(){ return document.hidden ? 3000 : 1300; }
 let gmailTrashSeen=false;
-function startPolling(){ gmailTrashSeen=false; setBusy(true); pollLog(); }
+function renderAiProgress(p){
+  $('aiDownloadProgress').classList.toggle('hidden', !p);
+  if(!p) return;
+  const label='Headers ready: '+p.completed.toLocaleString()+' / '+p.total.toLocaleString()
+    +' · Downloaded this run: '+p.downloaded.toLocaleString()
+    +' · Reused from cache: '+p.cached.toLocaleString()
+    +' · Cycle '+p.cycle+' / '+p.cycles;
+  $('aiDownloadText').textContent=label;
+  $('aiDownloadBar').max=Math.max(1,p.total);
+  $('aiDownloadBar').value=p.completed;
+  $('aiDownloadBar').setAttribute('aria-valuetext',label);
+}
+function startPolling(){ gmailTrashSeen=false; renderAiProgress(null); setBusy(true); pollLog(); }
 async function pollLog(){
   try{
     const d=await (await fetch(`/api/log/${SID}?cursor=${logCursor}`)).json();
     if(typeof d.cursor==='number') logCursor=d.cursor;
+    renderAiProgress(d.progress);
     if(d.lines && d.lines.length){ pushLines(d.lines);
       // Detect a real (non dry-run) move to Gmail Trash so we can remind the user.
       if(d.lines.some(l=> l.indexOf('Gmail Trash')!==-1 && l.indexOf('[DRY-RUN]')===-1)) gmailTrashSeen=true;
@@ -1615,6 +1671,11 @@ function jobPayload(){
     ai_cleanup:ai, ai_model: skip ? '' : ($('aiModel').value||''),
     ai_threshold:parseFloat($('aiThreshold').value)||6,
     ai_sample:parseInt($('aiSample').value)||5,
+    ai_max_messages:Number($('aiMaxMessages').value),
+    ai_cycle_size:Number($('aiCycleSize').value),
+    ai_resume_downloads:$('aiResumeDownloads').checked,
+    ai_start_date:$('aiStartDate').value||null,
+    ai_end_date:$('aiEndDate').value||null,
     ai_report_only:reportOnly,
     ai_skip_llm:skip,
     ai_flag_spam:$('aiFlagSpam')?$('aiFlagSpam').checked:false,
@@ -1792,6 +1853,10 @@ function parseJobArgs(args){
     ai:has('--ai-cleanup'), ai_report_only:has('--ai-report-only'), ai_flag_spam:has('--ai-flag-spam'),
     ai_no_check_spam:has('--ai-no-check-spam'), ai_model:val('--ai-model'),
     ai_threshold:val('--ai-threshold'), ai_sample:val('--ai-sample'),
+    ai_max_messages:val('--ai-max-messages')||'200000',
+    ai_cycle_size:val('--ai-cycle-size')||'20000',
+    ai_resume_downloads:!has('--ai-no-resume'),
+    ai_start_date:val('--ai-start-date'), ai_end_date:val('--ai-end-date'),
     empty:has('--empty-folder'), rule:val('--rule'), targets:val('--targets'),
     move:has('--move'), dest:val('--dest-folder'), gmail_trash:has('--gmail-trash'),
     expunge:has('--expunge'), scan_mode:val('--scan-mode')||'search' };
@@ -1824,6 +1889,11 @@ function jobDetailsHtml(j){
     rows.push(_recapRow('Engine', skip?'local <b>heuristic only</b> (no LLM)':('LLM <b>'+escapeHtml(o.ai_model)+'</b>')));
     rows.push(_recapRow('Threshold', escapeHtml(o.ai_threshold||'6')+' / 10'));
     rows.push(_recapRow('Sample', escapeHtml(o.ai_sample||'5')+' subjects/sender'));
+    rows.push(_recapRow('Maximum messages', escapeHtml(o.ai_max_messages)));
+    rows.push(_recapRow('Messages per cycle', escapeHtml(o.ai_cycle_size)));
+    rows.push(_recapRow('Resume downloads', o.ai_resume_downloads?'yes':'no'));
+    rows.push(_recapRow('Start date', escapeHtml(o.ai_start_date||'Any')));
+    rows.push(_recapRow('End date', escapeHtml(o.ai_end_date||'Any')));
     if(!o.ai_report_only) rows.push(_recapRow('Flag as spam', o.ai_flag_spam?'yes':'no'));
     rows.push(_recapRow('Check saved spam', o.ai_no_check_spam?'no':'yes'));
     disc = o.ai_report_only ? 'Builds an AI report (CSV) and <b>deletes nothing</b>.'
@@ -1955,6 +2025,7 @@ if($('modeToggle')) $('modeToggle').onclick=()=>{ if($('aiCleanup').disabled) re
 $('aiThreshold').oninput=()=>{ $('thrVal').textContent=parseFloat($('aiThreshold').value).toFixed(1); updateJobSummary(); };
 $('aiModel').onchange=()=>{ updateAiSecret(); updateJobSummary(); };
 if($('aiSample')) $('aiSample').addEventListener('input', updateJobSummary);
+for(const id of ['aiMaxMessages','aiCycleSize','aiResumeDownloads','aiStartDate','aiEndDate']) $(id).addEventListener('input', updateJobSummary);
 // AI report-mode checkboxes: keep the Skip LLM -> Report only invariant and refresh state.
 if($('aiReportOnly')) $('aiReportOnly').onchange=()=>{ if(!$('aiReportOnly').checked && $('aiSkipLlm')) $('aiSkipLlm').checked=false; refreshConditional(); updateJobSummary(); };
 if($('aiSkipLlm')) $('aiSkipLlm').onchange=()=>{ refreshConditional(); updateJobSummary(); };
@@ -1966,6 +2037,9 @@ function aiPayload(){
   const reportOnly=$('aiReportOnly') && $('aiReportOnly').checked;
   return { sid:SID, ...matchPayload(), folders:selectedFolders.length?selectedFolders:['INBOX'],
     threshold:parseFloat($('aiThreshold').value)||6, sample_size:parseInt($('aiSample').value)||5,
+    max_messages:Number($('aiMaxMessages').value),
+    cycle_size:Number($('aiCycleSize').value), resume_downloads:$('aiResumeDownloads').checked,
+    start_date:$('aiStartDate').value||null, end_date:$('aiEndDate').value||null,
     exclude:$('aiExclude').value, batch_size:parseInt($('batch').value)||500,
     model: skip ? '' : ($('aiModel').value||''), secret:$('aiSecret').value||'',
     report_only:!!reportOnly, skip_llm:!!skip,
@@ -2006,6 +2080,11 @@ function actionRecap(){
     rows.push(_recapRow('Engine', skip?'local <b>heuristic only</b> (no LLM, no cost)':(model?('LLM <b>'+escapeHtml(model)+'</b>'):'<b>heuristic only</b> (no model selected)')));
     rows.push(_recapRow('Threshold', escapeHtml($('aiThreshold').value)+' / 10'));
     rows.push(_recapRow('Sample', escapeHtml($('aiSample').value)+' subjects/sender'));
+    rows.push(_recapRow('Maximum messages', escapeHtml($('aiMaxMessages').value)));
+    rows.push(_recapRow('Messages per cycle', escapeHtml($('aiCycleSize').value)));
+    rows.push(_recapRow('Resume downloads', $('aiResumeDownloads').checked?'yes':'no'));
+    rows.push(_recapRow('Start date', escapeHtml($('aiStartDate').value||'Any')));
+    rows.push(_recapRow('End date', escapeHtml($('aiEndDate').value||'Any')));
     if(!reportOnly) rows.push(_recapRow('Flag as spam', ($('aiFlagSpam')&&$('aiFlagSpam').checked)?'yes - move 1 message to Junk, then delete the rest':'no'));
     rows.push(_recapRow('Check saved spam', ($('aiCheckSpam')&&$('aiCheckSpam').checked)?'yes - accept already-known senders without re-asking the LLM':'no'));
     const disc = reportOnly
@@ -2675,9 +2754,12 @@ function renderSpam(items){
     }
     else if(it.unsub_kind==='email') unsubCell='<span class="text-ok text-[11px] font-semibold cursor-help" title="Automatic: an unsubscribe email is sent from your active SMTP profile (Notifications tab). Most senders identify you by a unique token in the To address, so any From works; a few check the From, so for best results use an SMTP profile for the same mailbox you are cleaning.">auto ✉</span>';
     else if(it.unsub_kind==='oneclick') unsubCell='<span class="text-ok text-[11px] font-semibold cursor-help" title="Automatic: a single one-click HTTPS request (RFC 8058). No SMTP needed.">auto</span>';
-    else if(it.unsub_url) unsubCell='<a href="'+escapeHtml(it.unsub_url)+'" target="_blank" rel="noopener" title="Opens this sender&#39;s unsubscribe page in a new tab. The link is personalized to your subscription, so you usually just confirm there (no need to type your address)." class="text-brand-light text-[11px] hover:underline">link ↗</a>';
+    else if(it.unsub_url) unsubCell='<a href="'+escapeHtml(it.unsub_prefill_url||it.unsub_url)+'" target="_blank" rel="noopener noreferrer" title="'+(it.unsub_prefill_url?'Opens Coach&#39;s page with your connected email address. You still submit the form there.':'Opens this sender&#39;s unsubscribe page in a new tab. You complete the form there.')+'" class="spam-unsub-link text-brand-light text-[11px] hover:underline">'+(it.unsub_prefill_url?'email filled in':'link ↗')+'</a>';
     else if(it.list_unsubscribe) unsubCell='<span class="text-warn text-[11px] cursor-help" title="A List-Unsubscribe header was seen but no usable link is stored yet. Run a fresh AI report and it is normally captured (it then shows auto / auto ✉ / link ↗). If it persists, clear the local cache (connection card) and run the report again.">rescan</span>';
     else unsubCell='<span class="text-muted text-[11px] cursor-help" title="No List-Unsubscribe header - this sender can\'t be unsubscribed from here (only flagged/removed).">none</span>';
+    if(!it.unsub_done_at && it.unsub_url){
+      unsubCell+=' <button type="button" class="spam-open-unsub text-brand-light text-[11px] hover:underline" title="Uses browser control when enabled.">open page</button>';
+    }
     tr.innerHTML='<td class="py-2 pr-2"><input type="checkbox" data-addr="'+escapeHtml(it.address)+'" '+checked+'></td>'
       +'<td class="py-2 pr-3 whitespace-nowrap">'+escapeHtml(it.address)
         +' <button type="button" class="spam-preview text-brand-light text-[11px] hover:underline ml-1" title="Preview the subject lines of this sender&#39;s emails in the selected folders (message bodies are never downloaded, nothing is marked as read)">subjects</button></td>'
@@ -2690,6 +2772,10 @@ function renderSpam(items){
       +'<td class="py-2 px-2 text-center">'+unsubCell+'</td>';
     tr.querySelector('input').onchange=(e)=>{ const a=e.target.dataset.addr; if(e.target.checked) spamState.sel.add(a); else spamState.sel.delete(a); updateSpamSel(); };
     const pv=tr.querySelector('.spam-preview'); if(pv) pv.onclick=()=>openSubjects(it.address);
+    const unsubOpen=tr.querySelector('.spam-open-unsub'); if(unsubOpen) unsubOpen.onclick=()=>openUnsubscribePage(it.unsub_url);
+    const unsubLink=tr.querySelector('.spam-unsub-link'); if(unsubLink) unsubLink.onclick=(e)=>{
+      if($('unsubBrowserControl').checked){ e.preventDefault(); openUnsubscribePage(it.unsub_url); }
+    };
     body.appendChild(tr);
   });
   // pagination
@@ -2747,6 +2833,49 @@ if($('spamAddBtn')) $('spamAddBtn').onclick=async()=>{
     spamMsg('Added '+addr+' to the spam list.','text-ok'); spamState.offset=0; loadSpam(); refreshLoadSpam(); }
   catch(e){ spamMsg('Error: '+e.message,'text-danger'); }
 };
+async function openUnsubscribePage(url){
+  if(!SID){ spamMsg('Connect first.','text-warn'); return; }
+  if(!url){ spamMsg('Paste an unsubscribe URL first.','text-warn'); return; }
+  const sid=SID, browserControl=$('unsubBrowserControl').checked;
+  const autoSubmit=browserControl&&$('unsubAutoSubmit').checked;
+  let hostname;
+  try{ hostname=new URL(url).hostname; }
+  catch(e){ spamMsg('Error: '+e.message,'text-danger'); return; }
+  if(autoSubmit && !(await confirmDialog({
+    title:'Submit the unsubscribe form on this site?',
+    message:hostname+'\n\nThe app will also click the unsubscribe button if the form is clear.',
+    okText:'Unsubscribe'}))) return;
+  let tab=null;
+  if(!browserControl){
+    tab=window.open('about:blank','_blank');
+    if(!tab){ spamMsg('The browser blocked the new tab. Allow popups for this app.','text-warn'); return; }
+    tab.opener=null;
+  }
+  try{
+    spamMsg('Opening the unsubscribe page.','text-muted');
+    const r=await api('/api/unsubscribe-page',{sid,url,browser_control:browserControl,auto_submit:autoSubmit});
+    if(!browserControl){ tab.location.replace(r.url); return; }
+    for(let i=0;i<60;i++){
+      const response=await fetch('/api/unsubscribe-page/'+encodeURIComponent(sid)+'/'+encodeURIComponent(r.job_id));
+      const state=await response.json();
+      if(!response.ok) throw new Error(state.detail||response.statusText);
+      if(state.status!=='opening'){
+        spamMsg(state.message,state.status==='error'?'text-danger':(state.status==='manual'?'text-warn':'text-ok'));
+        return;
+      }
+      await new Promise(resolve=>setTimeout(resolve,1000));
+    }
+    spamMsg('The unsubscribe page is still loading. Check the browser window.','text-warn');
+  }catch(e){
+    if(tab) tab.close();
+    spamMsg('Error: '+e.message,'text-danger');
+  }
+}
+if($('unsubBrowserControl')) $('unsubBrowserControl').onchange=()=>{
+  $('unsubAutoSubmit').disabled=!$('unsubBrowserControl').checked;
+  if(!$('unsubBrowserControl').checked) $('unsubAutoSubmit').checked=false;
+};
+if($('unsubPageOpen')) $('unsubPageOpen').onclick=()=>openUnsubscribePage($('unsubPageUrl').value.trim());
 if($('spamUnsub')) $('spamUnsub').onclick=async()=>{
   const addrs=[...spamState.sel]; if(!addrs.length) return;
   if(!(await confirmDialog({title:'Unsubscribe from newsletters', message:'Unsubscribe from '+addrs.length+' selected sender(s)?\n\nThe automatic ones (✉ email or one-click) are sent now via an outbound request. Any manual ones get a link ↗ to open by hand.', okText:'Unsubscribe'}))) return;
@@ -2961,6 +3090,11 @@ $('btnRun').onclick=async ()=>{
     const reportOnly=$('aiReportOnly')&&$('aiReportOnly').checked;
     const skip=$('aiSkipLlm')&&$('aiSkipLlm').checked;
     const ap=aiPayload();
+    if(!$('aiMaxMessages').reportValidity()) return;
+    if(!$('aiCycleSize').reportValidity()) return;
+    if(ap.start_date && ap.end_date && ap.start_date>ap.end_date){
+      toastErr('Start date must not follow end date.'); return;
+    }
     if(reportOnly){
       // Report-only path: build the report, delete nothing (what "Generate report" used to do).
       if(!skip && (typeof LLM_MODELS!=='undefined'?LLM_MODELS:[]).length===0){

@@ -31,9 +31,11 @@ from __future__ import annotations
 import argparse
 import getpass
 import importlib.util
+import json
 import logging
 import os
 import sys
+from datetime import date
 
 from . import core
 from . import __version__
@@ -88,6 +90,17 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
                         help="Heuristic spam-score threshold 0-10 (default 6).")
     parser.add_argument("--ai-sample", type=int, default=5,
                         help="Sample emails per flagged sender (default 5).")
+    parser.add_argument("--ai-max-messages", type=int, default=200000,
+                        help="Limit AI scans to the newest messages across all folders.")
+    parser.add_argument("--ai-cycle-size", type=int, default=20000,
+                        help="Limit each AI download cycle to this many messages.")
+    parser.add_argument("--ai-no-resume", action="store_false",
+                        dest="ai_resume_downloads", default=True,
+                        help="Use --local-cache instead of automatic caching for AI downloads.")
+    parser.add_argument("--ai-start-date", type=date.fromisoformat,
+                        help="Start the AI scan on this received date, inclusive.")
+    parser.add_argument("--ai-end-date", type=date.fromisoformat,
+                        help="End the AI scan on this received date, inclusive.")
     parser.add_argument("--ai-exclude", metavar="ADDR", action="append",
                         default=[],
                         help="Extra sender to exclude from the AI report "
@@ -409,12 +422,15 @@ def _run_ai(conn, args: argparse.Namespace, folders: list[str],
     elif args.targets:
         addresses, domains, exact_domains = load_targets(args.targets)
     cache = None
-    if getattr(args, "local_cache", False):
+    if args.ai_resume_downloads or getattr(args, "local_cache", False):
         try:
             from .headercache import HeaderCache
             cache = HeaderCache()
             core.logger.info("Local header cache is ON.")
         except Exception as exc:  # pylint: disable=broad-exception-caught
+            if args.ai_resume_downloads:
+                print(f"[ERROR] {exc}")
+                return 5
             core.logger.warning("Local cache unavailable (%s); continuing.", exc)
     else:
         try:
@@ -441,7 +457,12 @@ def _run_ai(conn, args: argparse.Namespace, folders: list[str],
                                   exact_domains=exact_domains,
                                   search_argument=search_argument,
                                   batch_size=args.batch_size,
-                                  cache=cache, account=user)
+                                  cache=cache, account=user,
+                                  max_messages=args.ai_max_messages,
+                                  start_date=args.ai_start_date,
+                                  end_date=args.ai_end_date,
+                                  cycle_size=args.ai_cycle_size,
+                                  resume_downloads=args.ai_resume_downloads)
 
     ev = None
     if cfg is not None:
@@ -455,7 +476,10 @@ def _run_ai(conn, args: argparse.Namespace, folders: list[str],
             known_spam = set(spamstore.all_addresses(user))
         try:
             ev = ai.evaluate(report, cfg, record_cost=recorder,
-                             known_spam=known_spam)
+                             known_spam=known_spam,
+                             resume_account=(json.dumps(
+                                 [conn.host.lower(), conn.port, user])
+                                 if args.ai_resume_downloads else None))
         except RuntimeError as exc:
             print(f"[ERROR] {exc}")
             return 5
@@ -523,17 +547,25 @@ def _run_ai(conn, args: argparse.Namespace, folders: list[str],
             core.logger.warning("--ai-flag-spam: no Junk/Spam folder found - "
                                 "skipping that step.")
     total = 0
-    for folder in folders:
+    for folder in report["folders"]:
+        scoped = report.get("scope_uids")
+        uid_scope = ({u.encode() for u in scoped.get(folder, [])}
+                     if scoped is not None else None)
+        validity = report.get("scope_uidvalidity", {}).get(folder, "")
+        if uid_scope is not None and not uid_scope:
+            continue
         if junk:
             m, _h = core.flag_senders_as_spam(
                 conn, folder, confirmed, junk, per_sender=1,
-                dry_run=args.dry_run, batch_size=args.batch_size)
+                dry_run=args.dry_run, batch_size=args.batch_size,
+                uid_scope=uid_scope, scope_uidvalidity=validity)
             core.logger.info("Reported senders as spam in %r: %d message(s) "
                              "moved to %r.", folder, m, junk)
         total += core.process_folder(
             conn, folder, addresses=confirmed, dry_run=args.dry_run,
             expunge=args.expunge, gmail_trash=gmail,
-            batch_size=args.batch_size, scan_mode="search")
+            batch_size=args.batch_size, scan_mode="search",
+            uid_scope=uid_scope, scope_uidvalidity=validity)
     verb = "would be deleted" if args.dry_run else "deleted"
     core.logger.info("Done. %d message(s) %s.", total, verb)
     _notify_cli(args, folders, total, gmail=gmail, kind="AI Cleanup")
@@ -577,6 +609,13 @@ def main(argv: list[str] | None = None) -> int:
     """CLI entry point. Returns a process exit code."""
     # pylint: disable=too-many-return-statements
     args = parse_args(argv)
+    if args.ai_cleanup:
+        try:
+            core.validate_ai_limits(args.ai_max_messages, args.ai_start_date,
+                                    args.ai_end_date, args.ai_cycle_size)
+        except ValueError as exc:
+            print(f"[ERROR] {exc}")
+            return 2
 
     # Gate AI Cleanup behind the optional [ai] extra (verify what's installed),
     # mirroring the web UI which disables the whole AI Cleanup option when the

@@ -20,12 +20,69 @@ Standard library only (``urllib`` for the POST; the e-mail send lives in
 
 from __future__ import annotations
 
+import base64
+import binascii
 import email.header
+import json
 import re
 import urllib.parse
 import urllib.request
 
 _URI_RE = re.compile(r"<([^>]+)>")
+
+
+def validate_email_address(email_address: str) -> None:
+    if not re.fullmatch(r"[^@\s<>\"']+@[^@\s<>\"']+\.[^@\s<>\"']+",
+                        email_address or ""):
+        raise ValueError("The connected account must have a valid email address.")
+
+
+def prefill_coach_url(url: str, email_address: str) -> str:
+    """Open a Coach unsubscribe page with the connected email address."""
+    validate_email_address(email_address)
+    error = "Paste a supported Coach unsubscribe URL."
+    for _ in range(3):
+        if not isinstance(url, str) or len(url) > 16384 or any(
+                c in url for c in "\r\n\t"):
+            raise ValueError(error)
+        parsed = urllib.parse.urlsplit(url.strip())
+        if (parsed.scheme != "https" or parsed.username or parsed.password
+                or parsed.port not in (None, 443)):
+            raise ValueError(error)
+        query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+        host = parsed.hostname or ""
+        if host.endswith(".safelinks.protection.outlook.com") and parsed.path == "/":
+            urls = query.get("url", [])
+            if len(urls) != 1:
+                raise ValueError(error)
+            url = urls[0]
+        elif host == "e.mk.emna.coachoutlet.com" and parsed.path.startswith("/c2/"):
+            tokens = query.get("jwtP", [])
+            if len(tokens) != 1:
+                raise ValueError(error)
+            try:
+                # The payload supplies a candidate URL, not a trusted destination.
+                token = tokens[0]
+                payload = json.loads(base64.b64decode(
+                    token + "=" * (-len(token) % 4), altchars=b"-_", validate=True))
+                url = payload["linkUrl"]
+            except (ValueError, binascii.Error, KeyError, TypeError) as exc:
+                raise ValueError(error) from exc
+        elif host == "d.mk.emna.coach.com" and parsed.path == "/optout/index.php":
+            ids = query.get("mcID", [])
+            if len(ids) != 1 or not re.fullmatch(r"[A-Za-z0-9:._-]+", ids[0]):
+                raise ValueError(error)
+            params = {
+                "mcID": ids[0],
+                "style": "https://assets.coach.com/na/cordial/crdl_unsubscribe_coh.css",
+                "email": email_address,
+            }
+            return urllib.parse.urlunsplit((
+                "https", "d.mk.emna.coach.com", "/optout/index.php",
+                urllib.parse.urlencode(params), ""))
+        else:
+            raise ValueError(error)
+    raise ValueError(error)
 
 
 def _decode_mime_words(value: str) -> str:

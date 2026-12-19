@@ -30,6 +30,9 @@ Bulk-delete or move IMAP emails from the **command line** and a local **web
 interface**. The CLI uses only the Python standard library; the web UI and the AI
 features are optional extras (see [Install](#install)).
 
+The app accepts IMAP response lines up to 64 MiB.
+This lets large folders return message identifiers without Python's default 1 MB limit.
+
 **Windows and Linux** ship as **one-click installers** (no Python needed - see
 [Download](#download)); macOS and any other setup install via `pip`.
 
@@ -133,6 +136,36 @@ Rather use pip on any platform? See [Install](#install).
 ---
 
 ## Quick start - web interface (with AI)
+
+AI Cleanup defaults to the newest **200,000 messages across all selected folders**.
+Set **Maximum messages**, **Start date**, and **End date** in the AI panel.
+Both dates use the received date on the mail server and include the whole day.
+Blank dates leave that side of the range open.
+The limits also restrict deletions and spam moves, but do not change manual cleanup.
+
+The app searches recent date windows before it reads message headers.
+It reads only message dates when it must compare matches across folders.
+Scheduled AI jobs keep the same limits.
+The command-line options are `--ai-max-messages`, `--ai-start-date`, and `--ai-end-date`.
+
+Set the total with **Maximum messages** and the cycle size with **Messages per cycle**.
+The defaults are **200,000 messages in total** and **20,000 messages per cycle**.
+Each request still reads up to **50 headers**.
+**Resume downloads** saves each completed request to the local header cache.
+With **Resume downloads** off, the profile still controls local caching.
+After a stop or restart, reconnect and run with the same date range and filters.
+The app reuses complete cached headers and downloads only missing headers.
+The progress display shows the running total, new downloads, reused headers, and current cycle.
+AI analysis starts after all cycles and produces one combined report.
+The command-line options are `--ai-cycle-size` and `--ai-no-resume`.
+
+Completed LLM batches also remain on disk when **Resume downloads** is on.
+Reconnect and run AI Cleanup again to reuse matching batches.
+The account, model, server, and exact batch input must match.
+The app evaluates changed batches again.
+The app saves completed batches before it starts the next request.
+Failed requests do not count as completed batches.
+The app does not start a scan or delete messages after restart.
 
 The web interface is the easiest way to use the tool - including the AI cleanup -
 and the recommended path for most users.
@@ -405,7 +438,9 @@ the tool seeds two ready-to-use defaults you can edit or delete: **`gpt-4o-mini`
 - **Local & private (recommended):** an Ollama model (e.g. `ollama/llama3`) keeps
   everything on your machine. The `ollama-llama3` entry is only a pointer: you
   must install [Ollama](https://ollama.com), run `ollama pull llama3` and keep
-  Ollama running yourself - the app never installs or downloads a model. ⚠️ A **remote** model (OpenAI, OpenRouter, ...)
+  Ollama running yourself - the app never installs or downloads a model.
+  Local models have a 10-minute timeout for each request. The Stop control takes
+  effect between batches. ⚠️ A **remote** model (OpenAI, OpenRouter, ...)
   sends the sample subjects to that provider - the app warns you, and only ever
   sends subjects + stats, never message bodies.
 - **Edit** a saved model from the list (the **edit** button loads it into the
@@ -1267,6 +1302,28 @@ expunge...). This closes the loop: **AI finds the junk -> you act on it precisel
 ---
 
 ## Bulk unsubscribe from newsletters
+
+For a manual unsubscribe page, paste its URL into the **Unsubscribe link** field
+in the Spam tab. Enable **Browser control (Playwright)**. Click **Open unsubscribe page**.
+The app opens a separate browser window and fills one clear email field with
+your connected mailbox address. Your usual browser profile stays separate.
+Enable **Submit the unsubscribe form automatically** to let the app click one
+clear unsubscribe button. The app asks for confirmation before this step.
+The app does not overwrite a different email address.
+Login pages, CAPTCHA, multiple email fields, and unclear buttons need manual action.
+The app reports a submitted request, not a confirmed unsubscribe.
+Check the website for confirmation.
+
+Install the browser extra for this feature:
+
+```bash
+pip install "imap-cleanup-tool[web,browser]"
+```
+
+Windows uses the installed Microsoft Edge browser.
+Other systems use Playwright Chromium (`python -m playwright install chromium`).
+With browser control off, the app opens a normal tab.
+Coach links still support the site's email URL parameter without browser control.
 
 One of the most useful things you can do from the **Spam addresses** tab: stop the
 newsletters at the source. Many bulk senders include a `List-Unsubscribe` header;

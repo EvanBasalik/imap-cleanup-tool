@@ -1,6 +1,9 @@
 """Tests for the local heuristic AI-cleanup report (no LLM, no network)."""
 
 import unittest
+import shlex
+from datetime import date, datetime
+from unittest import mock
 
 from imap_cleanup_tool import ai, core
 
@@ -190,6 +193,181 @@ class AiReportTests(unittest.TestCase):
             "list_unsubscribe": 1, "unread_ratio": 0, "bulk": 0,
             "sender_pattern": 0, "frequency": 0})
         self.assertEqual(rep["senders"][0]["score"], 10.0)
+
+
+class DatedAIConn:
+    def __init__(self, folders):
+        self.folders = folders
+        self.folder = ""
+        self.commands = []
+        self.capabilities = ("IMAP4REV1", "MOVE")
+
+    def select(self, name, readonly=False):
+        self.folder = name.strip('"')
+        return "OK", [str(len(self.folders[self.folder])).encode()]
+
+    def response(self, name):
+        return name, [b"1"]
+
+    def uid(self, command, *args):
+        self.commands.append((self.folder, command, args))
+        messages = self.folders[self.folder]
+        if command == "SEARCH":
+            tokens = shlex.split(" ".join(
+                (arg.decode() if isinstance(arg, bytes) else str(arg))
+                for arg in args if arg is not None).replace("(", "").replace(")", ""))
+            wanted = []
+            for uid, message in messages.items():
+                received = datetime.fromisoformat(message["received"]).date()
+                include = True
+                for index, token in enumerate(tokens):
+                    if token in ("SINCE", "BEFORE"):
+                        bound = datetime.strptime(tokens[index + 1], "%d-%b-%Y").date()
+                        include &= received >= bound if token == "SINCE" else received < bound
+                    elif token == "FROM":
+                        include &= tokens[index + 1].lower() in message["from"].lower()
+                    elif token == "SUBJECT":
+                        include &= tokens[index + 1].lower() in message.get("subject", "sale").lower()
+                    elif token == "UID":
+                        include &= str(uid) in tokens[index + 1].split(",")
+                if include:
+                    wanted.append(str(uid).encode())
+            return "OK", [b" ".join(reversed(wanted))]
+        requested = [int(uid) for uid in args[0].split(b",")]
+        if command == "FETCH":
+            output = []
+            for uid in requested:
+                if uid not in messages:
+                    continue
+                message = messages[uid]
+                if args[1] == "(UID INTERNALDATE)":
+                    received = datetime.fromisoformat(message["received"])
+                    internal = (core._imap_date(received.date().isoformat())
+                                + received.strftime(" %H:%M:%S %z"))
+                    output.append(f'{uid} (UID {uid} INTERNALDATE "{internal}")'.encode())
+                else:
+                    headers = (f'From: {message["from"]}\r\n'
+                               f'Date: Mon, 1 Jan 2001 00:00:00 +0000\r\n'
+                               f'Subject: {message.get("subject", "sale")}\r\n')
+                    output.append((f"{uid} (UID {uid} FLAGS () BODY[] {{1}})".encode(),
+                                   headers.encode()))
+            return "OK", output
+        return "OK", [b""]
+
+
+class BoundedAiReportTests(unittest.TestCase):
+    def test_equal_limit_still_compares_dates_across_time_zones(self):
+        conn = DatedAIConn({"INBOX": {
+            1: {"from": "a@x.com", "received": "2026-11-18T00:01:00+14:00"},
+            2: {"from": "b@x.com", "received": "2026-11-17T23:59:00-12:00"}}})
+        report = core.build_ai_report(
+            conn, ["INBOX"], max_messages=1, end_date=date(2026, 12, 18))
+        self.assertEqual(report["scope_uids"], {"INBOX": ["2"]})
+
+    def test_newest_messages_share_one_cap_across_folders(self):
+        conn = DatedAIConn({
+            "INBOX": {
+                1: {"from": "a@x.com", "received": "2026-12-18T10:00:00+00:00"},
+                9: {"from": "old@x.com", "received": "2026-01-01T10:00:00+00:00"}},
+            "Archive": {
+                1: {"from": "b@x.com", "received": "2026-12-18T11:00:00+00:00"},
+                2: {"from": "c@x.com", "received": "2026-12-17T10:00:00+00:00"},
+                3: {"from": "old@x.com", "received": "2026-12-01T10:00:00+00:00"}}})
+        report = core.build_ai_report(
+            conn, ["INBOX", "Inbox", "Archive"], max_messages=2, threshold=0,
+            end_date=date(2026, 12, 18))
+        self.assertEqual(report["folders"], ["INBOX", "Archive"])
+        self.assertEqual(report["scope_uids"], {"INBOX": ["1"], "Archive": ["1"]})
+        self.assertEqual({s["sender"] for s in report["senders"]},
+                         {"a@x.com", "b@x.com"})
+        header_fetches = [args[0] for _, cmd, args in conn.commands
+                          if cmd == "FETCH" and "BODY.PEEK" in args[1]]
+        self.assertEqual(header_fetches, [b"1", b"1"])
+        self.assertFalse(any(args == (None, "ALL") for _, cmd, args in conn.commands
+                             if cmd == "SEARCH"))
+
+    def test_inclusive_dates_and_sender_or_rule_filter(self):
+        messages = {
+            1: {"from": "shop@x.com", "received": "2026-12-09T23:59:59+00:00"},
+            2: {"from": "shop@x.com", "received": "2026-12-10T00:00:00+00:00"},
+            3: {"from": "shop@x.com", "received": "2026-12-11T23:59:59+00:00"},
+            4: {"from": "shop@x.com", "received": "2026-12-12T00:00:00+00:00"},
+            5: {"from": "friend@x.com", "received": "2026-12-11T10:00:00+00:00",
+                "subject": "hello"}}
+        for scope in ({"addresses": {"shop@x.com"}},
+                      {"search_argument": 'SUBJECT "sale"'}):
+            with self.subTest(scope=scope):
+                conn = DatedAIConn({"INBOX": messages})
+                report = core.build_ai_report(
+                    conn, ["INBOX"], max_messages=20000,
+                    start_date=date(2026, 12, 10), end_date=date(2026, 12, 11),
+                    **scope)
+                self.assertEqual(report["scope_uids"]["INBOX"], ["2", "3"])
+                self.assertEqual(sum(s["count"] for s in report["senders"]), 2)
+
+    def test_20000_limit_bounds_header_requests(self):
+        messages = {uid: {"from": "shop@x.com",
+                          "received": f"2026-12-18T{uid % 24:02d}:00:00+00:00"}
+                    for uid in range(1, 20004)}
+        conn = DatedAIConn({"INBOX": messages})
+        with mock.patch.object(core, "_fetch_sender_meta", return_value=iter(())) as fetch:
+            report = core.build_ai_report(
+                conn, ["INBOX"], max_messages=20000, end_date=date(2026, 12, 18))
+        self.assertEqual(len(report["scope_uids"]["INBOX"]), 20000)
+        self.assertEqual(len(fetch.call_args.args[1]), 20000)
+
+    def test_open_range_expands_to_old_messages(self):
+        conn = DatedAIConn({"INBOX": {
+            1: {"from": "shop@x.com", "received": "1998-01-01T10:00:00+00:00"}}})
+        report = core.build_ai_report(
+            conn, ["INBOX"], max_messages=2, end_date=date(2026, 12, 18))
+        self.assertEqual(report["scope_uids"], {"INBOX": ["1"]})
+        self.assertGreater(sum(cmd == "SEARCH" for _, cmd, _ in conn.commands), 1)
+
+    def test_start_only_and_end_only_ranges(self):
+        messages = {
+            1: {"from": "shop@x.com", "received": "2026-12-10T10:00:00+00:00"},
+            2: {"from": "shop@x.com", "received": "2026-12-11T10:00:00+00:00"}}
+        for bounds, expected in (({"start_date": date(2026, 12, 11)}, ["2"]),
+                                 ({"end_date": date(2026, 12, 10)}, ["1"])):
+            with self.subTest(bounds=bounds):
+                report = core.build_ai_report(
+                    DatedAIConn({"INBOX": messages}), ["INBOX"], **bounds)
+                self.assertEqual(report["scope_uids"]["INBOX"], expected)
+
+    def test_cleanup_and_spam_moves_cannot_escape_scanned_uids(self):
+        messages = {
+            1: {"from": "shop@x.com", "received": "2026-12-10T10:00:00+00:00"},
+            2: {"from": "shop@x.com", "received": "2026-12-11T10:00:00+00:00"}}
+        conn = DatedAIConn({"INBOX": messages})
+        core.process_folder(conn, "INBOX", addresses={"shop@x.com"},
+                            dry_run=False, uid_scope={b"2"}, scope_uidvalidity="1")
+        core.flag_senders_as_spam(conn, "INBOX", {"shop@x.com"}, "Junk",
+                                 uid_scope={b"2"}, scope_uidvalidity="1")
+        actions = [(cmd, args[0]) for _, cmd, args in conn.commands
+                   if cmd in ("STORE", "MOVE", "COPY")]
+        self.assertEqual(actions, [("STORE", b"2"), ("MOVE", b"2")])
+
+    def test_invalid_limits_and_changed_folder_fail_before_actions(self):
+        for options in ({"max_messages": 0}, {"max_messages": -1},
+                        {"start_date": date(2026, 12, 12),
+                         "end_date": date(2026, 12, 11)}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                core.build_ai_report(mock.Mock(), ["INBOX"], **options)
+        conn = DatedAIConn({"INBOX": {}})
+        with self.assertRaisesRegex(RuntimeError, "folder changed"):
+            core.process_folder(conn, "INBOX", uid_scope={b"1"},
+                                scope_uidvalidity="2")
+        self.assertEqual(conn.commands, [])
+
+    def test_search_failure_and_stop_are_explicit(self):
+        conn = DatedAIConn({"INBOX": {}})
+        with mock.patch.object(conn, "uid", return_value=("NO", [b"failed"])):
+            with self.assertRaisesRegex(RuntimeError, "could not search"):
+                core.build_ai_report(conn, ["INBOX"], max_messages=1)
+        with self.assertRaises(core.StopRequested):
+            core.build_ai_report(conn, ["INBOX"], max_messages=1,
+                                 should_stop=lambda: True)
 
 
 class LLMHelpersTests(unittest.TestCase):
@@ -500,6 +678,27 @@ class FriendlyErrorTests(unittest.TestCase):
             "ollama/llama3")
         self.assertIn("Ollama", str(e))
 
+    def test_timeout_does_not_claim_server_is_unreachable(self):
+        e = ai._friendly_llm_error(
+            Exception("litellm.Timeout: Read timed out. Timeout passed=120.0"),
+            "ollama/llama3")
+        self.assertIn("did not respond before the timeout", str(e))
+        self.assertNotIn("Could not reach", str(e))
+
+    def test_timeout_does_not_retry_without_json_mode(self):
+        model = mock.Mock()
+        model.completion.side_effect = TimeoutError("Read timed out")
+        with self.assertRaises(TimeoutError):
+            ai._call_once(model, {"model": "ollama/llama3"})
+        self.assertEqual(model.completion.call_count, 1)
+
+    def test_json_mode_rejection_still_retries(self):
+        model = mock.Mock()
+        model.completion.side_effect = [ValueError("unsupported response_format"),
+                                        "response"]
+        self.assertEqual(ai._call_once(model, {"model": "test"}), "response")
+        self.assertEqual(model.completion.call_count, 2)
+
     def test_evaluate_translates_auth_error(self):
         import sys
         import types
@@ -522,7 +721,156 @@ class FriendlyErrorTests(unittest.TestCase):
             del sys.modules["litellm"]
 
 
+class EvaluationResumeTests(unittest.TestCase):
+    def test_completed_batch_survives_failure_and_resumes_without_rebilling(self):
+        import sys
+        import tempfile
+        import types
+        from pathlib import Path
+        from imap_cleanup_tool import llmcache
+
+        senders = [{"sender": f"s{i}@x.com", "flagged": True, "count": 1,
+                    "unread_ratio": 1.0, "per_week": 1,
+                    "list_unsubscribe": True, "score": 9, "samples": []}
+                   for i in range(3)]
+        report = {"senders": senders}
+        calls = []
+
+        def evaluate_batch(_model, _kwargs, batch, _retries):
+            calls.append([s["sender"] for s in batch])
+            if len(calls) == 2:
+                raise TimeoutError("timed out")
+            return ({s["sender"]: {"delete": False} for s in batch}, 10, 5)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(llmcache, "config_dir", return_value=Path(tmp)), \
+                mock.patch.dict(sys.modules, {"litellm": types.ModuleType("litellm")}), \
+                mock.patch.object(ai, "_evaluate_batch", side_effect=evaluate_batch):
+            recorder = mock.Mock()
+            cfg = {"model": "ollama/llama3"}
+            with self.assertRaises(RuntimeError):
+                ai.evaluate(report, cfg, batch_size=2, resume_account="mailbox",
+                            record_cost=recorder)
+            recorder.assert_called_once()
+            recorder.reset_mock()
+            result = ai.evaluate(report, cfg, batch_size=2,
+                                 resume_account="mailbox", record_cost=recorder)
+            self.assertEqual(calls, [
+                ["s0@x.com", "s1@x.com"], ["s2@x.com"], ["s2@x.com"]])
+            self.assertEqual(len(result["verdicts"]), 3)
+            self.assertEqual(result["prompt_tokens"], 20)
+            recorder.assert_called_once()
+            calls.clear()
+            recorder.reset_mock()
+            ai.evaluate(report, cfg, batch_size=2, resume_account="mailbox",
+                        record_cost=recorder)
+            self.assertEqual(calls, [])
+            recorder.assert_not_called()
+            for account, model, base, subject in (
+                    ("other", "ollama/llama3", "", ""),
+                    ("mailbox", "ollama/other", "", ""),
+                    ("mailbox", "ollama/llama3", "http://localhost:11435", ""),
+                    ("mailbox", "ollama/llama3", "", "changed subject")):
+                with self.subTest(account=account, model=model, base=base, subject=subject):
+                    calls.clear()
+                    senders[0]["samples"] = [{"subject": subject}] if subject else []
+                    with mock.patch.object(ai, "_evaluate_batch",
+                                           return_value=({}, 0, 0)) as changed:
+                        ai.evaluate(report, {"model": model, "api_base": base},
+                                    batch_size=2, resume_account=account)
+                        self.assertGreater(changed.call_count, 0)
+
+    def test_checkpoint_failure_stops_before_next_request(self):
+        import sys
+        import types
+        from imap_cleanup_tool import llmcache
+
+        sender = {"sender": "s@x.com", "flagged": True, "count": 1,
+                  "unread_ratio": 1.0, "per_week": 1,
+                  "list_unsubscribe": True, "score": 9, "samples": []}
+        with mock.patch.dict(sys.modules, {"litellm": types.ModuleType("litellm")}), \
+                mock.patch.object(llmcache, "LLMCache") as cache, \
+                mock.patch.object(ai, "_evaluate_batch",
+                                  return_value=({"s@x.com": {"delete": False}}, 1, 1)) as batch:
+            cache.return_value.get.return_value = None
+            cache.return_value.put.side_effect = RuntimeError("checkpoint failed")
+            with self.assertRaisesRegex(RuntimeError, "checkpoint failed"):
+                ai.evaluate({"senders": [sender, sender]},
+                            {"model": "m"}, batch_size=1, resume_account="a")
+            batch.assert_called_once()
+
+    def test_stop_preserves_batch_and_disabled_resume_ignores_cache(self):
+        import sys
+        import tempfile
+        import types
+        from pathlib import Path
+        from imap_cleanup_tool import llmcache
+
+        senders = [{"sender": f"s{i}@x.com", "flagged": True, "count": 1,
+                    "unread_ratio": 1.0, "per_week": 1,
+                    "list_unsubscribe": True, "score": 9, "samples": []}
+                   for i in range(2)]
+
+        def evaluate_batch(_model, _kwargs, batch, _retries):
+            return ({s["sender"]: {"delete": False} for s in batch}, 1, 1)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(llmcache, "config_dir", return_value=Path(tmp)), \
+                mock.patch.dict(sys.modules, {"litellm": types.ModuleType("litellm")}), \
+                mock.patch.object(ai, "_evaluate_batch", side_effect=evaluate_batch) as batch:
+            with self.assertRaises(core.StopRequested):
+                ai.evaluate({"senders": senders}, {"model": "m"}, batch_size=1,
+                            resume_account="a",
+                            should_stop=mock.Mock(side_effect=[False, True]))
+            batch.reset_mock()
+            ai.evaluate({"senders": senders}, {"model": "m"}, batch_size=1,
+                        resume_account="a")
+            self.assertEqual(batch.call_args.args[2], [senders[1]])
+            batch.assert_called_once()
+            batch.reset_mock()
+            ai.evaluate({"senders": senders}, {"model": "m"}, batch_size=1)
+            self.assertEqual(batch.call_count, 2)
+
+
+class ModelTimeoutTests(unittest.TestCase):
+    def test_model_timeout_defaults_and_override(self):
+        import sys
+        import types
+
+        sender = {"sender": "x@y.com", "flagged": True}
+        fake = types.ModuleType("litellm")
+        cases = [
+            ({"model": "ollama/llama3"}, None, ai.LOCAL_LLM_TIMEOUT),
+            ({"model": "gpt-4o-mini"}, None, ai.LLM_TIMEOUT),
+            ({"model": "ollama/llama3"}, 45, 45),
+        ]
+        with mock.patch.dict(sys.modules, {"litellm": fake}):
+            with mock.patch.object(ai, "_evaluate_batch",
+                                   return_value=({}, 0, 0)) as batch:
+                for cfg, timeout, expected in cases:
+                    with self.subTest(model=cfg["model"], timeout=timeout):
+                        ai.evaluate({"senders": [sender]}, cfg, timeout=timeout)
+                        self.assertEqual(batch.call_args.args[1]["timeout"], expected)
+
+
 class CliWeightTests(unittest.TestCase):
+    def test_ai_scan_arguments_and_invalid_range(self):
+        from imap_cleanup_tool import cli
+        args = cli.parse_args([
+            "--ai-cleanup", "--ai-max-messages", "12",
+            "--ai-cycle-size", "6", "--ai-no-resume",
+            "--ai-start-date", "2026-12-10", "--ai-end-date", "2026-12-11"])
+        self.assertEqual((args.ai_max_messages, args.ai_start_date, args.ai_end_date),
+                         (12, date(2026, 12, 10), date(2026, 12, 11)))
+        self.assertEqual(args.ai_cycle_size, 6)
+        self.assertFalse(args.ai_resume_downloads)
+        with mock.patch.object(core, "connect") as connect, \
+                mock.patch("builtins.print"):
+            self.assertEqual(cli.main([
+                "--ai-cleanup", "--ai-start-date", "2026-12-12",
+                "--ai-end-date", "2026-12-11"]), 2)
+            connect.assert_not_called()
+
     def test_parse_weights_ok(self):
         from imap_cleanup_tool.cli import _parse_ai_weights
         out = _parse_ai_weights(["unread_ratio=4", "bulk=2.5"])

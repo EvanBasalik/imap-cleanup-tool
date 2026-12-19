@@ -171,12 +171,27 @@ class WebApiTests(unittest.TestCase):
                 "addresses": ["news@x.com"], "oneclick_only": True})
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.json()["unsubscribed"], ["news@x.com"])
+        self.assertEqual(r.json()["oneclick"], ["news@x.com"])
         self.assertEqual(tgt.call_args.args[0], "me@example.com")
         self.assertEqual(mark.call_args.args[0], "me@example.com")
         with mock.patch.object(spamstore, "count", return_value=0):
             r = self.client.post("/api/spam-unsubscribe", json={
                 "account": "nobody@example.com", "addresses": ["news@x.com"]})
         self.assertEqual(r.status_code, 440)
+
+    def test_target_list_persists_on_server_without_session(self):
+        import tempfile
+        from pathlib import Path
+        from imap_cleanup_tool import scheduler
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(scheduler, "config_dir", return_value=Path(d)):
+            self.assertIsNone(self.client.get("/api/targets").json()["text"])
+            r = self.client.post("/api/targets", json={"text": "a.com\nb.com"})
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(self.client.get("/api/targets").json()["text"],
+                             "a.com\nb.com")
+            self.client.post("/api/targets", json={"text": ""})
+            self.assertEqual(self.client.get("/api/targets").json()["text"], "")
 
     def test_generic_browser_control_and_auto_submit_are_explicit(self):
         from imap_cleanup_tool import unsubscribe_browser, webapp

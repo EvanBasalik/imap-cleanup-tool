@@ -26,6 +26,7 @@ from contextlib import asynccontextmanager
 import io
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -464,6 +465,9 @@ def create_app():
         folders: list[str] = Field(default_factory=list)   # spam-flag scope
         skip_done: bool = False   # spam-unsubscribe: skip already-unsubscribed ones
         oneclick_only: bool = False   # spam-unsubscribe: send only the RFC 8058 POST
+
+    class TargetsIn(BaseModel):
+        text: str = Field(default="", max_length=2_000_000)
 
     class SpamAddIn(BaseModel):
         sid: str
@@ -1669,6 +1673,25 @@ def create_app():
                 deleted += 1
         return {"deleted": deleted}
 
+    # ----- Target list (What to match), saved across runs and ports -------- #
+    def _targets_path():
+        return scheduler.config_dir() / "ui-targets.txt"
+
+    @app.get("/api/targets")
+    def targets_get() -> dict[str, Any]:
+        path = _targets_path()
+        if not path.exists():
+            return {"text": None}
+        return {"text": path.read_text(encoding="utf-8")}
+
+    @app.post("/api/targets")
+    def targets_put(body: TargetsIn) -> dict[str, Any]:
+        path = _targets_path()
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(body.text, encoding="utf-8")
+        os.replace(tmp, path)
+        return {"saved": True}
+
     # ----- Spam addresses (per-account list from AI Cleanup) --------------- #
     @app.get("/api/spam/{sid}")
     def spam_list(sid: str, offset: int = 0, limit: int = 25, q: str = "",
@@ -1797,7 +1820,7 @@ def create_app():
             targets = [t for t in targets if t["address"] not in already]
             skipped = before - len(targets)
         smtp_ok = notifications.has_active_profile()
-        done, manual, failed = [], [], []
+        done, manual, failed, oneclick_done = [], [], [], []
         # Send all the mailto unsubscribes over ONE reused SMTP connection (gentler
         # on provider rate limits than connect+login per message), with retry on
         # transient errors. If the server starts throttling we stop emailing and
@@ -1813,6 +1836,7 @@ def create_app():
             if t["http"] and t["oneclick"]:
                 if unsub.http_one_click(t["http"]):
                     done.append(addr)
+                    oneclick_done.append(addr)
                     spamstore.mark_unsubscribed(
                         user, addr, "oneclick",
                         "one-click request confirmed (HTTP 2xx)", now)
@@ -1876,7 +1900,8 @@ def create_app():
         core.logger.info("Unsubscribe: %d auto, %d to open by hand, %d failed, "
                          "%d skipped (already done).",
                          len(done), len(manual), len(failed), skipped)
-        return {"unsubscribed": done, "manual": manual, "failed": failed,
+        return {"unsubscribed": done, "oneclick": oneclick_done,
+                "manual": manual, "failed": failed,
                 "skipped": skipped, "requested": len(body.addresses or []),
                 "with_method": len(targets) + skipped,
                 "rate_limited": rate_limited}

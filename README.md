@@ -1278,6 +1278,9 @@ reason + confidence) when a model was used.
 - **Add domains to target list** - adds the domain of each selected sender to the
   **Target list** in *What to match* on the Cleanup tab. It skips domains that the
   list already has, and it selects the Target list mode.
+
+  The app saves the target list on the server (`ui-targets.txt` in the config
+  folder). The list stays the same after a restart, and on every port.
 - **Flag senders as spam** - for each selected sender it scans the **folders
   selected in the Cleanup tab** (just like a run; the popup shows which), finds
   their mail and reports them to the server's spam filter (so **future** mail is
@@ -1382,7 +1385,9 @@ link opens your mail app.
 For a one-click sender, the column shows a **(POST)** button, not a link. A link
 click sends a GET request, and many one-click endpoints answer a GET with an error
 page. The button asks for confirmation. Then it sends the RFC 8058 POST for that
-sender only. It never falls back to email.
+sender only. It never falls back to email. When the POST succeeds, the app adds
+the sender's domain to the Target list. **Unsubscribe** does the same for each
+sender that it unsubscribes with one-click.
 
 The Spam addresses tab does not need a live IMAP connection. When the session
 ends, the tab uses the account name in the Cleanup tab and shows *(offline)*. The

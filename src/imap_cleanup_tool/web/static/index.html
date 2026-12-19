@@ -2844,17 +2844,32 @@ function spamSelDomains(){
   spamState.sel.forEach(a=>{ const s=String(a||'').trim().toLowerCase(); const i=s.lastIndexOf('@'); const d=i>=0?s.slice(i+1):''; if(d && /^[a-z0-9.-]+$/.test(d)) out.add(d); });
   return [...out].sort();
 }
-if($('spamAddDomains')) $('spamAddDomains').onclick=()=>{
-  const domains=spamSelDomains();
-  if(!domains.length){ spamMsg('No domains found in the selection.','text-muted'); return; }
+// Saves the target list locally and on the server, so it persists across runs and ports.
+let _targetsSaveTimer=null;
+function persistTargets(){
+  const text=$('targets').value;
+  try{localStorage.setItem('icw_targets',text);}catch(_){}
+  clearTimeout(_targetsSaveTimer);
+  _targetsSaveTimer=setTimeout(()=>{
+    fetch('/api/targets',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text})}).catch(()=>{});
+  },400);
+}
+function addDomainsToTargets(domains){
   const cur=$('targets').value.replace(/\s+$/,'');
   const have=new Set(cur.split('\n').map(s=>s.trim().toLowerCase()).filter(Boolean));
-  const fresh=domains.filter(d=>!have.has(d));
+  const fresh=[...new Set(domains)].filter(d=>d && !have.has(d));
   if(fresh.length) $('targets').value=(cur?cur+'\n':'')+fresh.join('\n');
-  try{localStorage.setItem('icw_targets',$('targets').value);}catch(_){}
+  persistTargets();
   const tgt=document.querySelector('input[name=mode][value=targets]');
   if(tgt && !tgt.checked){ tgt.checked=true; tgt.dispatchEvent(new Event('change',{bubbles:true})); }
   if(typeof updateJobSummary==='function') updateJobSummary();
+  return fresh;
+}
+function domainOf(addr){ const s=String(addr||'').trim().toLowerCase(); const i=s.lastIndexOf('@'); const d=i>=0?s.slice(i+1):''; return /^[a-z0-9.-]+$/.test(d)?d:''; }
+if($('spamAddDomains')) $('spamAddDomains').onclick=()=>{
+  const domains=spamSelDomains();
+  if(!domains.length){ spamMsg('No domains found in the selection.','text-muted'); return; }
+  const fresh=addDomainsToTargets(domains);
   const skipped=domains.length-fresh.length;
   spamMsg('Added '+fresh.length+' domain(s) to the target list'+(skipped?(' ('+skipped+' already there)'):'')+'. See What to match on the Cleanup tab.','text-ok');
 };
@@ -2935,7 +2950,11 @@ async function sendOneClickPost(it){
   try{
     const r=await api('/api/spam-unsubscribe',{sid:SID,account:spamAcct(),addresses:[it.address],skip_done:false,oneclick_only:true});
     const done=(r.unsubscribed||[]).length, failed=r.failed||[], manual=(r.manual||[]).length;
-    if(done){ spamMsg('Unsubscribed '+it.address+' with one-click POST.','text-ok'); }
+    if(done){
+      const d=domainOf(it.address);
+      const added=d?addDomainsToTargets([d]):[];
+      spamMsg('Unsubscribed '+it.address+' with one-click POST.'+(d?(added.length?(' Added '+d+' to the target list.'):(' '+d+' is already in the target list.')):''),'text-ok');
+    }
     else if(failed.length){ spamMsg('Failed for '+it.address+': '+(failed[0].reason||'unknown error')+'.','text-warn'); }
     else if(manual){ spamMsg('The one-click POST did not work for '+it.address+'. Open its page by hand.','text-warn'); }
     else { spamMsg('No change for '+it.address+'.','text-muted'); }
@@ -2975,6 +2994,8 @@ if($('spamUnsub')) $('spamUnsub').onclick=async()=>{
       msg+='; '+failed+' failed'+(reasons.length?(' ('+reasons.join('; ')+')'):'');
     }
     if(noMethod) msg+='; '+noMethod+' had no unsubscribe info (run a fresh AI report to detect it)';
+    const ocDomains=[...new Set((r.oneclick||[]).map(domainOf).filter(Boolean))];
+    if(ocDomains.length){ const added=addDomainsToTargets(ocDomains); if(added.length) msg+='; added '+added.length+' one-click domain(s) to the target list'; }
     if(r.rate_limited) msg+='. ⚠️ Your mail server hit a sending limit, so the remaining unsubscribe emails were not sent';
     const warn = !!(failed || r.rate_limited);
     // The rate-limited leftovers were NOT marked done, so they're still "auto".
@@ -3023,7 +3044,7 @@ $('togglePass').onclick=()=>{ const p=$('password'); p.type=p.type==='password'?
 if($('btnOAuthSignin')) $('btnOAuthSignin').onclick=()=>oauthSignin({target:'imap', provider:(currentImapProvider().oauth_provider||'')});
 if($('btnSmtpOAuth')) $('btnSmtpOAuth').onclick=()=>oauthSignin({target:'smtp', provider:(currentSmtpProvider().oauth_provider||'')});
 document.querySelectorAll('input[name=mode]').forEach(r=> r.onchange=()=>{ const mode=document.querySelector('input[name=mode]:checked').value; try{localStorage.setItem('icw_mode',mode);}catch(_){} const rule=mode==='rule'; $('paneRule').classList.toggle('hidden',!rule); $('paneTargets').classList.toggle('hidden',rule); refreshConditional(); });
-$('targets').addEventListener('input', ()=>{ try{localStorage.setItem('icw_targets',$('targets').value);}catch(_){} updateJobSummary(); });
+$('targets').addEventListener('input', ()=>{ persistTargets(); updateJobSummary(); });
 if($('aiExclude')) $('aiExclude').addEventListener('input', updateJobSummary);
 $('btnAddFolder').onclick=()=>{ const v=$('manualFolder').value.trim(); if(!v){ toastErr('Enter a folder / label name first.'); return; } if(!selectedFolders.includes(v))selectedFolders.push(v); if(!knownFolders.some(f=>f.name===v))knownFolders.push({name:v,count:null}); $('manualFolder').value=''; renderFolders(); };
 async function createServerFolder(name){
@@ -3203,7 +3224,7 @@ if($('btnJobSource')) $('btnJobSource').onclick=async()=>{
 };
 $('btnInstallJob').onclick=async()=>{ if(!(await confirmJobOverwrite())) return; try{ const d=await api('/api/jobs/install',jobPayload()); $('jobCmd').classList.remove('hidden'); $('jobCmd').textContent=d.message+'\n\n'+d.command; loadJobs(); }catch(e){ toastErr(e.message); } };
 function download(name, text){ const a=document.createElement('a'); a.href=URL.createObjectURL(new Blob([text],{type:'text/plain'})); a.download=name; document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(a.href); }
-$('targetsFile').onchange=(e)=>{ const f=e.target.files[0]; if(!f)return; const r=new FileReader(); r.onload=()=>{ $('targets').value=r.result; try{localStorage.setItem('icw_targets',$('targets').value);}catch(_){} log('Loaded target list from '+f.name+'.'); }; r.readAsText(f); e.target.value=''; };
+$('targetsFile').onchange=(e)=>{ const f=e.target.files[0]; if(!f)return; const r=new FileReader(); r.onload=()=>{ $('targets').value=r.result; persistTargets(); log('Loaded target list from '+f.name+'.'); }; r.readAsText(f); e.target.value=''; };
 async function saveTargets(){
   const text=$('targets').value;
   const fname='targets_'+humanStamp()+'.txt';
@@ -3218,7 +3239,7 @@ $('btnSaveTargets').onclick=saveTargets;
 if($('btnClearTargets')) $('btnClearTargets').onclick=()=>{
   if(!$('targets').value.trim()) return;
   $('targets').value=''; loadedSpamAddrs=[];
-  try{localStorage.setItem('icw_targets','');}catch(_){}
+  persistTargets();
   log('Target list cleared.');
 };
 
@@ -3271,7 +3292,7 @@ if($('btnLoadSpam')) $('btnLoadSpam').onclick=async()=>{
     const fresh=addrs.filter(a=>!have.has(a.toLowerCase()));
     $('targets').value=fresh.length ? (kept?kept+'\n':'')+fresh.join('\n') : kept;
     loadedSpamAddrs=fresh.slice();   // track only what we added
-    try{localStorage.setItem('icw_targets',$('targets').value);}catch(_){}
+    persistTargets();
     if(!addrs.length) log('No saved spam addresses match score '+op+' '+score+' (cleared the previous load).');
     else log('Loaded '+addrs.length+' spam address(es) into the target list (score '+op+' '+score+').');
   }catch(e){ log('[ERROR] '+e.message); }
@@ -3856,6 +3877,11 @@ $('btnDeleteProfile').onclick=async ()=>{
 
 function restoreUiState(){
   const t=localStorage.getItem('icw_targets'); if(t!=null) $('targets').value=t;
+  fetch('/api/targets').then(r=>r.ok?r.json():null).then(d=>{
+    if(!d) return;
+    if(d.text==null){ if($('targets').value) persistTargets(); return; }
+    if(d.text!==$('targets').value){ $('targets').value=d.text; try{localStorage.setItem('icw_targets',d.text);}catch(_){} if(typeof updateJobSummary==='function') updateJobSummary(); }
+  }).catch(()=>{});
   const mode=localStorage.getItem('icw_mode');
   if(mode==='rule'||mode==='targets'){ const r=document.querySelector('input[name=mode][value="'+mode+'"]'); if(r) r.checked=true; }
   const rule=document.querySelector('input[name=mode]:checked').value==='rule';

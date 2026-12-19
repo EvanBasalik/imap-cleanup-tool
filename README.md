@@ -1384,6 +1384,11 @@ click sends a GET request, and many one-click endpoints answer a GET with an err
 page. The button asks for confirmation. Then it sends the RFC 8058 POST for that
 sender only. It never falls back to email.
 
+The Spam addresses tab does not need a live IMAP connection. When the session
+ends, the tab uses the account name in the Cleanup tab and shows *(offline)*. The
+list, one-click POSTs, and SMTP unsubscribe emails still work. **Flag senders as
+spam**, **Remove from list**, and adding an address need a connection.
+
 When you paste an Outlook Safe Links URL in the unsubscribe URL box, the app opens
 the destination URL. It does not open the `safelinks.protection.outlook.com` wrapper.
 

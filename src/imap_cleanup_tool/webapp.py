@@ -457,7 +457,8 @@ def create_app():
         notify_runs: bool | None = None
 
     class SpamActionIn(BaseModel):
-        sid: str
+        sid: str | None = None
+        account: str = ""         # used only when there is no live session
         addresses: list[str] = Field(default_factory=list)
         mode: str = "move"        # spam-flag: "delete" (move 1 + delete rest) | "move"
         folders: list[str] = Field(default_factory=list)   # spam-flag scope
@@ -589,6 +590,21 @@ def create_app():
             raise HTTPException(440, "Not connected. Click Connect.")
         sess.touch()
         return sess
+
+    def _spam_account(sid: str | None, account: str | None) -> str:
+        """Account for spam-list work that needs no IMAP connection.
+
+        A live session wins. Without one, accept an account that already has a
+        saved spam list, so one-click and SMTP unsubscribes work offline.
+        """
+        sess = _SESSIONS.get(sid or "")
+        if sess is not None:
+            sess.touch()
+            return sess.user
+        acct = (account or "").strip().lower()
+        if acct and spamstore.count(acct) > 0:
+            return acct
+        raise HTTPException(440, "Not connected. Click Connect.")
 
     def _resolve_match(match: "Match", allow_empty: bool = False):
         """Return (addresses, domains, exact_domains, search_argument).
@@ -1657,9 +1673,9 @@ def create_app():
     @app.get("/api/spam/{sid}")
     def spam_list(sid: str, offset: int = 0, limit: int = 25, q: str = "",
                   unsub: str = "all", sort: str = "score",
-                  dir: str = "desc") -> dict[str, Any]:
-        sess = _session(sid)
-        res = spamstore.list_addresses(sess.user, offset=offset, limit=limit,
+                  dir: str = "desc", account: str = "") -> dict[str, Any]:
+        user = _spam_account(sid, account)
+        res = spamstore.list_addresses(user, offset=offset, limit=limit,
                                        search=q, unsub=unsub, sort_by=sort,
                                        sort_dir=dir)
         from .unsubscribe import prefill_coach_url
@@ -1667,12 +1683,12 @@ def create_app():
             if item.get("unsub_url"):
                 try:
                     item["unsub_prefill_url"] = prefill_coach_url(
-                        item["unsub_url"], sess.user)
+                        item["unsub_url"], user)
                 except ValueError:
                     pass  # Unsupported links retain their existing behavior.
         # so the UI can warn when mailto-unsubscribes can't be sent (no SMTP)
         res["smtp_active"] = notifications.has_active_profile()
-        res["unsub_email_total"] = spamstore.count_unsub_email(sess.user)
+        res["unsub_email_total"] = spamstore.count_unsub_email(user)
         return res
 
     @app.post("/api/unsubscribe-page")
@@ -1767,16 +1783,16 @@ def create_app():
         method is a plain https link are returned as ``manual`` (the UI opens
         them).
         """
-        sess = _session(body.sid)
+        user = _spam_account(body.sid, body.account)
         from . import unsubscribe as unsub
         from datetime import datetime
         now = datetime.now().astimezone().isoformat(timespec="seconds")
-        targets = spamstore.unsub_targets(sess.user, body.addresses)
+        targets = spamstore.unsub_targets(user, body.addresses)
         # optionally skip senders we already unsubscribed (the UI asks when the
         # selection includes some) - leaves the door open to re-do them otherwise
         skipped = 0
         if body.skip_done:
-            already = set(spamstore.done_addresses(sess.user, body.addresses))
+            already = set(spamstore.done_addresses(user, body.addresses))
             before = len(targets)
             targets = [t for t in targets if t["address"] not in already]
             skipped = before - len(targets)
@@ -1798,7 +1814,7 @@ def create_app():
                 if unsub.http_one_click(t["http"]):
                     done.append(addr)
                     spamstore.mark_unsubscribed(
-                        sess.user, addr, "oneclick",
+                        user, addr, "oneclick",
                         "one-click request confirmed (HTTP 2xx)", now)
                     continue
                 reason = "one-click request failed"
@@ -1829,7 +1845,7 @@ def create_app():
                             to, subj, bod = unsub.parse_mailto(t["mailto"])
                             sender.send(to, subj, bod)
                             done.append(addr)
-                            spamstore.mark_unsubscribed(sess.user, addr, "email",
+                            spamstore.mark_unsubscribed(user, addr, "email",
                                                         "unsubscribe email sent", now)
                             done_it = True
                             time.sleep(0.2)        # gentle pacing between sends
@@ -1842,7 +1858,7 @@ def create_app():
             if not done_it and t["http"]:
                 url = t["http"]
                 try:
-                    url = unsub.prefill_coach_url(url, sess.user)
+                    url = unsub.prefill_coach_url(url, user)
                 except ValueError:
                     pass  # Unsupported links retain their existing behavior.
                 manual.append({"address": addr, "url": url})
@@ -1872,15 +1888,15 @@ def create_app():
         The UI calls this before unsubscribing so it can ask whether to re-do or
         skip the already-done ones.
         """
-        sess = _session(body.sid)
-        return {"done": len(spamstore.done_addresses(sess.user, body.addresses)),
+        user = _spam_account(body.sid, body.account)
+        return {"done": len(spamstore.done_addresses(user, body.addresses)),
                 "selected": len(body.addresses or [])}
 
     @app.post("/api/spam-select-all")
     def spam_select_all(body: SpamActionIn) -> dict[str, Any]:
         """All spam addresses for the account (used by 'select all' bulk ops)."""
-        sess = _session(body.sid)
-        return {"addresses": spamstore.all_addresses(sess.user)}
+        user = _spam_account(body.sid, body.account)
+        return {"addresses": spamstore.all_addresses(user)}
 
     @app.post("/api/spam-flag")
     def spam_flag(body: SpamActionIn) -> dict[str, Any]:

@@ -2717,11 +2717,12 @@ function spamMsg(t,cls){
   if(cls==='text-ok') spamMsgTimer=setTimeout(()=>spamMsg(''), 8000);
 }
 function fmtPct(x){ return x==null?'':Math.round(x*100)+'%'; }
+function spamAcct(){ return SID? '' : (($('user')||{}).value||'').trim(); }
 async function loadSpam(){
-  if(!SID){ return; }
+  if(!SID && !spamAcct()){ return; }
   spamState.limit=parseInt($('spamPageSize').value)||25;
   try{
-    const d=await (await fetch(`/api/spam/${SID}?offset=${spamState.offset}&limit=${spamState.limit}&q=${encodeURIComponent(spamState.search)}&unsub=${spamState.unsub}&sort=${spamState.sortBy}&dir=${spamState.sortDir}`)).json();
+    const d=await (await fetch(`/api/spam/${SID}?offset=${spamState.offset}&limit=${spamState.limit}&q=${encodeURIComponent(spamState.search)}&unsub=${spamState.unsub}&sort=${spamState.sortBy}&dir=${spamState.sortDir}&account=${encodeURIComponent(spamAcct())}`)).json();
     spamState.total=d.total; renderSpam(d.items||[]);
     renderSpamSmtpBanner(d.smtp_active, d.unsub_email_total||0);
   }catch(e){ spamMsg('Error: '+e.message,'text-danger'); }
@@ -2735,7 +2736,7 @@ function renderSpamSmtpBanner(smtpActive, emailTotal){
   } else { el.classList.add('hidden'); el.innerHTML=''; }
 }
 function renderSpam(items){
-  $('spamAccount').textContent = SID? ('· '+($('user').value||'')) : '· not connected';
+  $('spamAccount').textContent = SID? ('· '+($('user').value||'')) : (spamAcct()? ('· '+spamAcct()+' (offline)') : '· not connected');
   $('spamTotalCount').textContent='('+spamState.total+')';
   const body=$('spamBody'); body.innerHTML='';
   if(!items.length){ const why = spamState.search ? ' match your search' : (spamState.unsub&&spamState.unsub!=='all' ? ' match this Unsub filter' : ' yet - run an AI Cleanup report first'); body.innerHTML='<tr><td colspan="10" class="py-6 text-center text-muted text-xs">No spam addresses'+why+'.</td></tr>'; }
@@ -2858,7 +2859,7 @@ if($('spamAddDomains')) $('spamAddDomains').onclick=()=>{
   spamMsg('Added '+fresh.length+' domain(s) to the target list'+(skipped?(' ('+skipped+' already there)'):'')+'. See What to match on the Cleanup tab.','text-ok');
 };
 if($('spamSelectAll')) $('spamSelectAll').onchange=(e)=>{ document.querySelectorAll('#spamBody input[type=checkbox]').forEach(cb=>{ cb.checked=e.target.checked; const a=cb.dataset.addr; if(e.target.checked) spamState.sel.add(a); else spamState.sel.delete(a); }); updateSpamSel(); };
-if($('spamSelectAllAcct')) $('spamSelectAllAcct').onclick=async()=>{ try{ const r=await api('/api/spam-select-all',{sid:SID,addresses:[]}); (r.addresses||[]).forEach(a=>spamState.sel.add(a)); spamMsg('Selected all '+spamState.sel.size+' address(es) across pages.','text-muted'); loadSpam(); }catch(e){ spamMsg('Error: '+e.message,'text-danger'); } };
+if($('spamSelectAllAcct')) $('spamSelectAllAcct').onclick=async()=>{ try{ const r=await api('/api/spam-select-all',{sid:SID,account:spamAcct(),addresses:[]}); (r.addresses||[]).forEach(a=>spamState.sel.add(a)); spamMsg('Selected all '+spamState.sel.size+' address(es) across pages.','text-muted'); loadSpam(); }catch(e){ spamMsg('Error: '+e.message,'text-danger'); } };
 if($('spamPrev')) $('spamPrev').onclick=()=>{ spamState.offset=Math.max(0, spamState.offset-spamState.limit); loadSpam(); };
 if($('spamNext')) $('spamNext').onclick=()=>{ spamState.offset+=spamState.limit; loadSpam(); };
 if($('spamPageSize')) $('spamPageSize').onchange=()=>{ spamState.offset=0; loadSpam(); };
@@ -2924,7 +2925,7 @@ if($('unsubBrowserControl')) $('unsubBrowserControl').onchange=()=>{
 };
 if($('unsubPageOpen')) $('unsubPageOpen').onclick=()=>openUnsubscribePage($('unsubPageUrl').value.trim());
 async function sendOneClickPost(it){
-  if(!SID){ spamMsg('Connect first.','text-warn'); return; }
+  if(!SID && !spamAcct()){ spamMsg('Enter your account name on the Cleanup tab first.','text-warn'); return; }
   let host=''; try{ host=new URL(it.unsub_url).hostname; }catch(_){}
   const again=it.unsub_done_at?'\n\nThis sender is already marked as unsubscribed. The app sends the request again.':'';
   if(!(await confirmDialog({title:'Send the one-click unsubscribe?',
@@ -2932,7 +2933,7 @@ async function sendOneClickPost(it){
     okText:'Unsubscribe'}))) return;
   spamMsg('Sending the one-click unsubscribe for '+it.address+'.','text-muted');
   try{
-    const r=await api('/api/spam-unsubscribe',{sid:SID,addresses:[it.address],skip_done:false,oneclick_only:true});
+    const r=await api('/api/spam-unsubscribe',{sid:SID,account:spamAcct(),addresses:[it.address],skip_done:false,oneclick_only:true});
     const done=(r.unsubscribed||[]).length, failed=r.failed||[], manual=(r.manual||[]).length;
     if(done){ spamMsg('Unsubscribed '+it.address+' with one-click POST.','text-ok'); }
     else if(failed.length){ spamMsg('Failed for '+it.address+': '+(failed[0].reason||'unknown error')+'.','text-warn'); }
@@ -2947,7 +2948,7 @@ if($('spamUnsub')) $('spamUnsub').onclick=async()=>{
   // if some of the selection were already unsubscribed, let the user re-do or skip them
   let skipDone=false;
   try{
-    const pc=await api('/api/spam-unsub-precheck',{sid:SID,addresses:addrs});
+    const pc=await api('/api/spam-unsub-precheck',{sid:SID,account:spamAcct(),addresses:addrs});
     if(pc.done>0){
       const choice=await choiceDialog({
         title:'Some are already unsubscribed',
@@ -2962,7 +2963,7 @@ if($('spamUnsub')) $('spamUnsub').onclick=async()=>{
   }catch(_){ /* precheck failed -> just proceed with all */ }
   spamMsg('Unsubscribing '+addrs.length+' sender(s)… this can take a moment.','text-muted');
   try{
-    const r=await api('/api/spam-unsubscribe',{sid:SID,addresses:addrs,skip_done:skipDone});
+    const r=await api('/api/spam-unsubscribe',{sid:SID,account:spamAcct(),addresses:addrs,skip_done:skipDone});
     const auto=(r.unsubscribed||[]).length, manual=(r.manual||[]).length, failed=(r.failed||[]).length;
     const skipped=r.skipped||0;
     const noMethod=Math.max(0,(r.requested||0)-(r.with_method||0));

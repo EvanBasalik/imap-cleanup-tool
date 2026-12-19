@@ -157,6 +157,27 @@ class WebApiTests(unittest.TestCase):
         finally:
             webapp._SESSIONS.pop(sid, None)
 
+    def test_one_click_unsubscribe_works_without_live_session(self):
+        from imap_cleanup_tool import spamstore, unsubscribe
+        targets = [{"address": "news@x.com", "mailto": None,
+                    "http": "https://x.example/one", "oneclick": True}]
+        with mock.patch.object(spamstore, "count", return_value=3), \
+                mock.patch.object(spamstore, "unsub_targets",
+                                  return_value=targets) as tgt, \
+                mock.patch.object(spamstore, "mark_unsubscribed") as mark, \
+                mock.patch.object(unsubscribe, "http_one_click", return_value=True):
+            r = self.client.post("/api/spam-unsubscribe", json={
+                "sid": None, "account": " Me@Example.com ",
+                "addresses": ["news@x.com"], "oneclick_only": True})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["unsubscribed"], ["news@x.com"])
+        self.assertEqual(tgt.call_args.args[0], "me@example.com")
+        self.assertEqual(mark.call_args.args[0], "me@example.com")
+        with mock.patch.object(spamstore, "count", return_value=0):
+            r = self.client.post("/api/spam-unsubscribe", json={
+                "account": "nobody@example.com", "addresses": ["news@x.com"]})
+        self.assertEqual(r.status_code, 440)
+
     def test_generic_browser_control_and_auto_submit_are_explicit(self):
         from imap_cleanup_tool import unsubscribe_browser, webapp
         sid = "generic-browser-test"

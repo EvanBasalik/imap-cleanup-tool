@@ -115,17 +115,17 @@ def _row_dict(r: sqlite3.Row) -> dict:
     mailto = r["unsub_mailto"]
     http = r["unsub_http"]
     oneclick = bool(r["unsub_oneclick"])
-    # "auto" = we can unsubscribe without the user (send an email, or one-click POST)
+    # "auto" = we can unsubscribe without the user (one-click POST, or send an email)
     auto = bool(mailto) or (bool(http) and oneclick)
-    # how it would be done (mailto wins, matching the unsubscribe endpoint):
-    #   "email"    -> auto, an unsubscribe email sent from the active SMTP profile
+    # how it would be done (one-click wins, matching the unsubscribe endpoint):
     #   "oneclick" -> auto, a one-click HTTPS POST (RFC 8058)
+    #   "email"    -> auto, an unsubscribe email sent from the active SMTP profile
     #   "link"     -> manual, a plain link that opens a confirmation page
     #   ""         -> nothing actionable captured
-    if mailto:
-        kind = "email"
-    elif http and oneclick:
+    if http and oneclick:
         kind = "oneclick"
+    elif mailto:
+        kind = "email"
     elif http:
         kind = "link"
     else:
@@ -194,15 +194,21 @@ _SORTS = {
 
 
 # Unsubscribe-capability filters for the Spam tab. "auto" = we can do it without
-# the user (mailto, or a one-click http link); "manual" = only a plain http link
-# that opens a confirmation page; "none" = no List-Unsubscribe at all.
+# the user (mailto, or a one-click http link), split into "oneclick" (RFC 8058,
+# no SMTP) and "email" (mailto only, needs SMTP) to match the row badge;
+# "manual" = only a plain http link that opens a confirmation page; "none" = no
+# List-Unsubscribe at all.
+_UNSUB_ONECLICK = ("(unsub_http IS NOT NULL AND unsub_http<>''"
+                   " AND unsub_oneclick=1)")
 _UNSUB_AUTO = ("((unsub_mailto IS NOT NULL AND unsub_mailto<>'')"
-               " OR (unsub_http IS NOT NULL AND unsub_http<>'' AND unsub_oneclick=1))")
+               f" OR {_UNSUB_ONECLICK})")
 _UNSUB_ANY = ("((unsub_mailto IS NOT NULL AND unsub_mailto<>'')"
               " OR (unsub_http IS NOT NULL AND unsub_http<>''))")
 _UNSUB_DONE = "(unsub_done_at IS NOT NULL AND unsub_done_at<>'')"
 _UNSUB_FILTERS = {
     "auto": _UNSUB_AUTO,
+    "oneclick": _UNSUB_ONECLICK,          # auto, no SMTP (badge "auto")
+    "email": f"({_UNSUB_AUTO} AND NOT {_UNSUB_ONECLICK})",  # badge "auto ✉"
     "manual": f"({_UNSUB_ANY} AND NOT {_UNSUB_AUTO})",
     "none": f"NOT {_UNSUB_ANY}",
     "done": _UNSUB_DONE,                  # already unsubscribed (✓ done)
@@ -336,17 +342,20 @@ def done_addresses(account: str, addresses: list) -> list:
 
 
 def count_unsub_email(account: str) -> int:
-    """Senders whose automatic unsubscribe needs an email (a ``mailto:`` target).
+    """Senders whose automatic unsubscribe needs an email.
 
-    These are the ones that require an active SMTP profile to unsubscribe
-    automatically; used to decide whether to warn the user.
+    These have a ``mailto:`` target but no RFC 8058 one-click link, so they
+    require an active SMTP profile to unsubscribe automatically; used to decide
+    whether to warn the user.
     """
     account = (account or "").strip().lower()
     conn = _connect()
     try:
         return conn.execute(
             "SELECT COUNT(*) FROM spam WHERE account=? AND unsub_mailto IS NOT NULL"
-            " AND unsub_mailto<>''", (account,)).fetchone()[0]
+            " AND unsub_mailto<>'' AND NOT (unsub_http IS NOT NULL"
+            " AND unsub_http<>'' AND COALESCE(unsub_oneclick, 0)=1)",
+            (account,)).fetchone()[0]
     finally:
         conn.close()
 

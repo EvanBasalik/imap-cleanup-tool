@@ -1760,9 +1760,10 @@ def create_app():
     def spam_unsubscribe(body: SpamActionIn) -> dict[str, Any]:
         """Unsubscribe from the selected senders via their List-Unsubscribe.
 
-        Automatic for **mailto:** (sent from the active SMTP profile) and for
-        RFC 8058 **one-click** HTTPS POSTs. Senders whose only method is a plain
-        https link are returned as ``manual`` (the UI opens them).
+        Automatic for RFC 8058 **one-click** HTTPS POSTs (tried first) and for
+        **mailto:** (sent from the active SMTP profile). Senders whose only
+        method is a plain https link are returned as ``manual`` (the UI opens
+        them).
         """
         sess = _session(body.sid)
         from . import unsubscribe as unsub
@@ -1790,14 +1791,21 @@ def create_app():
             addr = t["address"]
             done_it = False
             reason = ""
-            # 1) prefer the mailto path (most senders identify you by the To token)
+            # 1) prefer RFC 8058 one-click: no SMTP needed, no mail sent
+            if t["http"] and t["oneclick"]:
+                if unsub.http_one_click(t["http"]):
+                    done.append(addr)
+                    spamstore.mark_unsubscribed(
+                        sess.user, addr, "oneclick",
+                        "one-click request confirmed (HTTP 2xx)", now)
+                    continue
+                reason = "one-click request failed"
+            # 2) then the mailto path (most senders identify you by the To token)
             if t["mailto"]:
                 if not smtp_ok:
-                    failed.append({"address": addr, "reason":
-                                   "no active SMTP profile (set one in "
-                                   "Notifications to send unsubscribe emails)"})
-                    continue
-                if rate_limited:
+                    reason = ("no active SMTP profile (set one in "
+                              "Notifications to send unsubscribe emails)")
+                elif rate_limited:
                     reason = "SMTP rate limit reached - try again later"
                 elif sender_err:
                     reason = sender_err
@@ -1808,7 +1816,7 @@ def create_app():
                         except notifications.NotifyError as exc:
                             sender_err = str(exc)
                             reason = sender_err
-                    if sender is not None and not reason:
+                    if sender is not None:
                         try:
                             to, subj, bod = unsub.parse_mailto(t["mailto"])
                             sender.send(to, subj, bod)
@@ -1822,23 +1830,16 @@ def create_app():
                             reason = str(exc)      # stop emailing; report the rest
                         except notifications.NotifyError as exc:
                             reason = str(exc)      # try the link below
-            # 2) no mailto, or the email send errored: use the https link if any
-            #    (RFC 8058 one-click if advertised, else a manual confirmation page)
+            # 3) nothing automatic worked: hand the https link to the user
             if not done_it and t["http"]:
-                if t["oneclick"] and unsub.http_one_click(t["http"]):
-                    done.append(addr)
-                    spamstore.mark_unsubscribed(
-                        sess.user, addr, "oneclick",
-                        "one-click request confirmed (HTTP 2xx)", now)
-                else:
-                    url = t["http"]
-                    try:
-                        url = unsub.prefill_coach_url(url, sess.user)
-                    except ValueError:
-                        pass  # Unsupported links retain their existing behavior.
-                    manual.append({"address": addr, "url": url})
+                url = t["http"]
+                try:
+                    url = unsub.prefill_coach_url(url, sess.user)
+                except ValueError:
+                    pass  # Unsupported links retain their existing behavior.
+                manual.append({"address": addr, "url": url})
                 done_it = True
-            # 3) nothing usable left - report why (with any link, for the UI)
+            # 4) nothing usable left - report why (with any link, for the UI)
             if not done_it:
                 failed.append({"address": addr,
                                "reason": reason or "no usable unsubscribe method",

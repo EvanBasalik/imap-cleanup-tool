@@ -1337,7 +1337,9 @@ allows different mechanisms:
 - **HTTPS one-click** (RFC 8058, the sender advertises `List-Unsubscribe-Post`) →
   a single **HTTPS POST** (`List-Unsubscribe=One-Click`). Fully **automatic**. If the
   endpoint sits behind a redirect, the POST is **re-issued to the new location** (so
-  the body isn't dropped), and success is an **HTTP 2xx**.
+  the body isn't dropped), and success is an **HTTP 2xx**. When a sender offers both
+  methods, the tool uses **one-click first**. It sends an email only if no one-click
+  link exists or the one-click request fails.
 - **Plain HTTPS link** (no one-click) → usually a **confirmation page** that
   **can't be automated**; you finish it by hand in the browser.
 
@@ -1358,8 +1360,9 @@ So the result is **automatic for most, plus open-the-page for the rest**. The
 
 - **`✓ done`** - already unsubscribed; hover for the **method, date and result** of
   the request (this is recorded per sender once an automatic unsubscribe succeeds).
+- **`auto`** - automatic via a one-click HTTPS request (no SMTP needed).
 - **`auto ✉`** - automatic via a `mailto:` (an email sent from your active SMTP
-  profile). **`auto`** - automatic via a one-click HTTPS request (no SMTP needed).
+  profile). This badge shows only when the sender has no one-click link.
 - **`link ↗`** - a confirmation page you open by hand.
 - **`rescan`** - a `List-Unsubscribe` was seen but no usable link is stored **yet**;
   just **run a fresh AI report** and it is normally captured. If it still persists,
@@ -1377,14 +1380,16 @@ the action you get a summary (*N unsubscribed automatically, M need a manual pag
 K failed*). If a sender's **email** send **errors**, it **falls back to the sender's
 HTTPS link** when there is one - so it becomes a **manual** row you can finish by
 hand rather than a hard failure. (Senders that need email when you have **no active
-SMTP profile** are flagged up front by the banner above the list and reported with a
-**reason**, rather than quietly using another method.) The summary shows the
+SMTP profile** are flagged up front by the banner above the list. They become
+**manual** rows when they have an HTTPS link. Otherwise, the summary reports them
+with a **reason**.) The summary shows the
 **reason** for any failures so you know what to fix. Rather than blasting dozens of browser tabs
 (pop-up blockers eat them anyway), the list
 then **filters itself to the manual ones** so they are the only rows left - open
 each with its per-row **`link ↗`**. You can reach that view any time with the
-**Unsub filter** at the top of the tab (`all` / `auto` / `manual` / `none` /
-`done` = already unsubscribed).
+**Unsub filter** at the top of the tab (`all` / `auto (any)` / `auto (one-click)` /
+`auto ✉ (email)` / `manual` / `none` / `done` = already unsubscribed). Use
+**auto (one-click)** to select only the senders that need no SMTP profile.
 
 **Mail-server send limits.** All the `mailto:` unsubscribes are sent over a
 **single reused SMTP connection** (gentler on provider rate limits than a fresh

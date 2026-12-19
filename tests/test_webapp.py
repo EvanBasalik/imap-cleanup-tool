@@ -114,6 +114,36 @@ class WebApiTests(unittest.TestCase):
         finally:
             webapp._SESSIONS.pop(sid, None)
 
+    def test_unsubscribe_prefers_one_click_then_falls_back_to_email(self):
+        from imap_cleanup_tool import spamstore, unsubscribe, webapp
+        sid = "one-click-first-test"
+        webapp._SESSIONS[sid] = webapp.Session(
+            sid, None, "imap.example.com", 993, "mailbox@example.com")
+        targets = [{"address": "both@x.com", "mailto": "mailto:u@x.com",
+                    "http": "https://x.example/one", "oneclick": True}]
+        sender = mock.Mock()
+        try:
+            for oneclick_ok, method in ((True, "oneclick"), (False, "email")):
+                with mock.patch.object(spamstore, "unsub_targets",
+                                       return_value=targets), \
+                        mock.patch.object(spamstore, "mark_unsubscribed") as mark, \
+                        mock.patch.object(unsubscribe, "http_one_click",
+                                          return_value=oneclick_ok) as post, \
+                        mock.patch.object(notifications, "has_active_profile",
+                                          return_value=True), \
+                        mock.patch.object(notifications, "open_active_sender",
+                                          return_value=sender) as open_sender, \
+                        mock.patch("time.sleep"):
+                    r = self.client.post("/api/spam-unsubscribe", json={
+                        "sid": sid, "addresses": ["both@x.com"]})
+                self.assertEqual(r.status_code, 200)
+                self.assertEqual(r.json()["unsubscribed"], ["both@x.com"])
+                post.assert_called_once_with("https://x.example/one")
+                self.assertEqual(mark.call_args.args[2], method)
+                self.assertEqual(open_sender.called, not oneclick_ok)
+        finally:
+            webapp._SESSIONS.pop(sid, None)
+
     def test_generic_browser_control_and_auto_submit_are_explicit(self):
         from imap_cleanup_tool import unsubscribe_browser, webapp
         sid = "generic-browser-test"

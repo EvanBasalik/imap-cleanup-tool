@@ -172,6 +172,15 @@ class SpamStoreTests(unittest.TestCase):
                 self.assertEqual(rows["none@x.com"]["unsub_kind"], "")
                 # only the mailto sender needs SMTP
                 self.assertEqual(ss.count_unsub_email("a@x.com"), 1)
+                # a sender with both methods uses one-click and needs no SMTP
+                s5 = _sender("both@x.com", 5)
+                s5["unsub_mailto"] = "mailto:u@x.com"
+                s5["unsub_http"] = "https://x.com/one"; s5["unsub_oneclick"] = True
+                ss.record_from_report("a@x.com", _report([s5]), "report")
+                both = [it for it in ss.list_addresses("a@x.com", limit=50)["items"]
+                        if it["address"] == "both@x.com"][0]
+                self.assertEqual(both["unsub_kind"], "oneclick")
+                self.assertEqual(ss.count_unsub_email("a@x.com"), 1)
                 # targets returns only rows with a method
                 t = {x["address"]: x for x in ss.unsub_targets(
                     "a@x.com", ["auto@x.com", "manual@x.com", "none@x.com"])}
@@ -206,6 +215,16 @@ class SpamStoreTests(unittest.TestCase):
                                   "manual@x.com", "none@x.com"})
                 self.assertEqual(addrs("auto"),
                                  {"auto@x.com", "oneclick@x.com"})
+                self.assertEqual(addrs("oneclick"), {"oneclick@x.com"})
+                self.assertEqual(addrs("email"), {"auto@x.com"})
+                # a sender with both methods counts as one-click, not email
+                s5 = _sender("both@x.com", 5)
+                s5["unsub_mailto"] = "mailto:u@x.com"
+                s5["unsub_http"] = "https://x.com/b"; s5["unsub_oneclick"] = True
+                ss.record_from_report("a@x.com", _report([s5]), "report")
+                self.assertEqual(addrs("oneclick"), {"oneclick@x.com", "both@x.com"})
+                self.assertEqual(addrs("email"), {"auto@x.com"})
+                ss.delete_addresses("a@x.com", ["both@x.com"])
                 self.assertEqual(addrs("manual"), {"manual@x.com"})
                 self.assertEqual(addrs("none"), {"none@x.com"})
                 # "done" = already unsubscribed (none yet)

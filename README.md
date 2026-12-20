@@ -1401,8 +1401,10 @@ SMTP profile** are flagged up front by the banner above the list and reported wi
 (pop-up blockers eat them anyway), the list
 then **filters itself to the manual ones** so they are the only rows left - open
 each with its per-row **`link ↗`**. You can reach that view any time with the
-**Unsub filter** at the top of the tab (`all` / `auto` / `manual` / `none` /
-`done` = already unsubscribed).
+**Unsub filter** at the top of the tab (`all` / `auto` / `auto ✉ (email)` /
+`manual` / `none` / `done` = already unsubscribed). `auto ✉ (email)` shows only
+the senders that are not done and that get an unsubscribe email from the active
+SMTP profile.
 
 **Mail-server send limits.** All the `mailto:` unsubscribes are sent over a
 **single reused SMTP connection** (gentler on provider rate limits than a fresh

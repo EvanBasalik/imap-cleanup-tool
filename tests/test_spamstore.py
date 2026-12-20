@@ -207,11 +207,13 @@ class SpamStoreTests(unittest.TestCase):
                 self.assertEqual(addrs("auto"),
                                  {"auto@x.com", "oneclick@x.com"})
                 self.assertEqual(addrs("manual"), {"manual@x.com"})
+                self.assertEqual(addrs("email"), {"auto@x.com"})
                 self.assertEqual(addrs("none"), {"none@x.com"})
                 # "done" = already unsubscribed (none yet)
                 self.assertEqual(addrs("done"), set())
                 ss.mark_unsubscribed("a@x.com", "auto@x.com", "email", "sent")
                 self.assertEqual(addrs("done"), {"auto@x.com"})
+                self.assertEqual(addrs("email"), set())
                 # totals reflect the filter (not just the page)
                 self.assertEqual(
                     ss.list_addresses("a@x.com", unsub="manual")["total"], 1)

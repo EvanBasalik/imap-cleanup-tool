@@ -551,6 +551,14 @@ tailwind.config = { theme: { extend: {
       <input id="batch" class="field mt-1" value="500">
       <p class="text-[11px] text-muted mb-1">How many messages each IMAP request handles. Used at <b>full size</b> by: <b>Count / Run / Export</b> matching in <b>"full"</b> mode (header fetch), <b>Export</b> (message bodies), the <b>Import</b> duplicate-check (Message-IDs), and <b>Delete</b> / <b>Expunge</b> / <b>Move</b> / <b>Empty</b>. <b>Capped</b> for a few: <b>AI Cleanup</b> and <b>List senders</b> fetch headers at <b>max 50</b>/request, and on <b>Gmail</b> <b>"move to Trash"</b> is auto-capped at <b>200</b> (so these ignore a larger batch size). The <b>"search"</b> mode does one server-side SEARCH, so batch size doesn't apply there. <i>The import itself is one message at a time (IMAP APPEND), so it isn't batched.</i></p>
 
+      <div id="pendingBanner" class="hidden mt-5 rounded-lg border border-warn/50 bg-warn/10 px-3 py-2 text-sm">
+        <div id="pendingText" class="text-warn"></div>
+        <div class="flex gap-2 mt-2">
+          <button id="btnPendingResume" type="button" class="px-3 py-1.5 rounded-lg bg-brand text-ink font-semibold text-xs">Resume</button>
+          <button id="btnPendingDiscard" type="button" class="px-3 py-1.5 rounded-lg border border-line text-danger text-xs">Discard</button>
+          <span class="tip"><span class="ic">i</span><span class="bub">A real run saves the messages it matched <b>before</b> it deletes or moves them, and removes each batch when the server accepts it. If the connection drops or the session times out, the rest stays saved on this machine. <b>Resume</b> finishes that work without a new match (and without a new LLM call). It skips messages that no longer exist, and it skips a folder that the server renumbered. <b>Discard</b> forgets the saved list.</span></span>
+        </div>
+      </div>
       <div class="flex gap-2 mt-5">
         <button id="btnRun" class="flex-1 bg-brand hover:bg-brand-light text-ink font-bold text-lg tracking-wide rounded-lg px-4 py-3.5 transition">▶ RUN</button>
         <button id="btnStop" class="hidden px-4 py-3.5 rounded-lg bg-danger text-ink font-bold">■ Stop</button>
@@ -1560,6 +1568,7 @@ async function pollLog(){
       loadAiReports();   // a finished run may have saved a new report
       refreshLoadSpam(); // a finished AI run may have added spam addresses
       refreshCacheInfo(); // ... and may have grown the header cache
+      refreshPending();   // an interrupted (or finished) run changes the saved list
       // Deletion changes folder counts - refresh the folder list (unified flow).
       if(pendingRefreshFolders && (d.status==='done' || d.status==='stopped')){ pendingRefreshFolders=false; refreshFoldersQuiet(); }
       if(gmailTrashSeen && d.status==='done'){ gmailTrashSeen=false; showTrashNotice(); }
@@ -3051,6 +3060,7 @@ function applyConnected(d){
   loadAiReports();   // show this account's reports right away (no manual reload)
   refreshLoadSpam(); // show the "Load saved Spam addresses" box if any exist
   refreshCacheInfo(); // show cached-header count + Clear cache control
+  refreshPending();   // offer to resume a run that a dropped session interrupted
   log('Connected. Loaded '+knownFolders.length+' folder(s).'); toast('Connected - '+knownFolders.length+' folder(s) loaded.', 'border-ok/50 bg-ok/15 text-ok'); refreshConditional();
   if($('tab-scheduling') && !$('tab-scheduling').classList.contains('hidden')) loadJobs();
 }
@@ -3238,7 +3248,34 @@ if($('btnClearCache')) $('btnClearCache').onclick=async()=>{
   try{ await api('/api/header-cache/'+SID, null, 'DELETE'); log('Local header cache cleared.'); refreshCacheInfo(); }
   catch(e){ log('[ERROR] '+e.message); }
 };
-/* ---------- Load saved Spam addresses into the Target list ---------- */
+/* ---------- Resume a run that a dropped session interrupted ---------- */
+const PENDING_VERB={delete:'delete', expunge:'delete (expunge)', gmail_trash:'move to Gmail Trash', move:'move'};
+async function refreshPending(){
+  const box=$('pendingBanner'); if(!box) return;
+  if(!SID){ box.classList.add('hidden'); return; }
+  try{
+    const r=await fetch('/api/pending/'+SID); if(!r.ok){ box.classList.add('hidden'); return; }
+    const d=await r.json(); const n=d.total||0;
+    box.classList.toggle('hidden', n===0);
+    if(!n) return;
+    const parts=(d.groups||[]).map(g=>g.count+' to '+(PENDING_VERB[g.action]||g.action)+' in '+g.folder+(g.action==='move'&&g.dest?(' → '+g.dest):''));
+    const when=d.created? (' (saved '+new Date(d.created*1000).toLocaleString()+')') : '';
+    $('pendingText').textContent='An interrupted run left '+n+' message'+(n===1?'':'s')+' unfinished'+when+': '+parts.join('; ')+'.';
+  }catch(_){ /* leave as-is */ }
+}
+if($('btnPendingResume')) $('btnPendingResume').onclick=async()=>{
+  if(!SID){ toastErr('Not connected.'); return; }
+  if(!(await confirmDialog({title:'Resume interrupted run', message:$('pendingText').textContent+' Finish this now? This is a real change, not a dry run.', okText:'Resume', danger:true}))) return;
+  $('pendingBanner').classList.add('hidden');
+  log('Resuming the interrupted run …');
+  startJob('/api/pending-resume',{sid:SID}, true);
+};
+if($('btnPendingDiscard')) $('btnPendingDiscard').onclick=async()=>{
+  if(!SID){ toastErr('Not connected.'); return; }
+  if(!(await confirmDialog({title:'Discard saved messages', message:'Forget the saved list? The messages stay in the mailbox. A new Run must match them again.', okText:'Discard'}))) return;
+  try{ await api('/api/pending-clear',{sid:SID}); log('Saved list of the interrupted run discarded.'); refreshPending(); }
+  catch(e){ log('[ERROR] '+e.message); }
+};
 async function refreshLoadSpam(){
   const row=$('loadSpamRow'); if(!row) return;
   if(!SID){ row.classList.add('hidden'); return; }

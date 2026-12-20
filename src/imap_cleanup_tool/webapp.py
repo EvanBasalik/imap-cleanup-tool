@@ -262,6 +262,15 @@ def _session_cache(sess: "Session"):
         return None
 
 
+def _pending_store():
+    """The store of matched-but-unfinished messages (None if it cannot open)."""
+    try:
+        from .pending import PendingStore
+        return PendingStore()
+    except Exception:  # pylint: disable=broad-exception-caught
+        return None
+
+
 def _install_log_dispatch() -> None:
     """Attach (once) a handler that routes core log records to the running job
     of the current thread, so each background run captures only its own log."""
@@ -1207,7 +1216,8 @@ def create_app():
                         gmail_trash=body.gmail_trash, move=body.move,
                         dest_folder=dest, should_stop=rs.stop.is_set,
                         cache=cache, account=sess.user,
-                        exclude=_parse_exclude(body.exclude_text))
+                        exclude=_parse_exclude(body.exclude_text),
+                        pending=None if body.dry_run else _pending_store())
             verb = "would be processed" if body.dry_run else "processed"
             core.logger.info("Done. %d message(s) %s.", total, verb)
             rs.result = {"processed": total, "dry_run": body.dry_run}
@@ -1223,6 +1233,44 @@ def create_app():
 
         run_state = _start_run(sess, "run", work)
         return {"run_id": run_state.run_id}
+
+    # ----- resume an interrupted run ------------------------------------- #
+    @app.get("/api/pending/{sid}")
+    def pending_summary(sid: str) -> dict[str, Any]:
+        """Messages a real run matched but did not finish (for this account)."""
+        sess = _session(sid)
+        store = _pending_store()
+        if store is None:
+            return {"total": 0, "groups": [], "created": None}
+        return store.summary(sess.user)
+
+    @app.post("/api/pending-resume")
+    def pending_resume(body: SidIn) -> dict[str, Any]:
+        """Finish the saved actions of an interrupted run, without a new match."""
+        sess = _session(body.sid)
+        if sess.run and sess.run.status == "running":
+            raise HTTPException(409, "An operation is already running.")
+        store = _pending_store()
+        if store is None or not store.summary(sess.user)["total"]:
+            raise HTTPException(404, "Nothing is waiting to resume.")
+
+        def work(rs: RunState) -> None:
+            total = core.resume_pending(sess.conn, store, sess.user,
+                                        should_stop=rs.stop.is_set)
+            core.logger.info("Done. %d message(s) processed (resumed).", total)
+            rs.result = {"processed": total, "dry_run": False}
+
+        run_state = _start_run(sess, "run", work)
+        return {"run_id": run_state.run_id}
+
+    @app.post("/api/pending-clear")
+    def pending_clear(body: SidIn) -> dict[str, Any]:
+        """Discard the saved actions of an interrupted run."""
+        sess = _session(body.sid)
+        store = _pending_store()
+        if store is not None:
+            store.clear(sess.user)
+        return {"ok": True}
 
     @app.post("/api/count")
     def count_matches(body: RunIn) -> dict[str, Any]:
@@ -1517,7 +1565,8 @@ def create_app():
                     sess.conn, folder, addresses=confirmed, dry_run=body.dry_run,
                     expunge=body.expunge, gmail_trash=gmail,
                     batch_size=body.batch_size, scan_mode="search",
-                    should_stop=rs.stop.is_set)
+                    should_stop=rs.stop.is_set, account=sess.user,
+                    pending=None if body.dry_run else _pending_store())
             verb = "would be deleted" if body.dry_run else "deleted"
             core.logger.info("=> AI Cleanup: %d message(s) %s.", total, verb)
             _notify_run(sess.user, folders, total, dry_run=body.dry_run,
@@ -1929,7 +1978,8 @@ def create_app():
                         deleted += core.process_folder(
                             sess.conn, folder, addresses=addrs, dry_run=False,
                             expunge=not gmail, gmail_trash=gmail,
-                            batch_size=core.UID_CHUNK_SIZE, scan_mode="search")
+                            batch_size=core.UID_CHUNK_SIZE, scan_mode="search",
+                            account=sess.user, pending=_pending_store())
             except (OSError, core.imaplib.IMAP4.error) as exc:
                 detail = f"Flag-as-spam failed: {exc}{_network_error_hint(exc)}"
                 sess.add_log(f"[NETWORK ERROR] {detail}")

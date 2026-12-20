@@ -514,6 +514,24 @@ renumbers messages - folder recreated, mailbox migrated, ...); if it changes, th
 stale rows are dropped and headers are re-fetched. Stored locally in a small
 SQLite file (`header_cache.sqlite`) in your config directory.
 
+The fetch saves headers to the cache every 500 messages, not only at the end. If
+the connection drops during a long fetch, the next run reuses the saved headers.
+
+### Resume an interrupted run
+
+A real run (not a dry run or a report) saves the UIDs of the matched messages in
+the same SQLite file before it deletes or moves them. Each batch that the server
+accepts is removed from this list. A normal finish or **Stop** clears the list.
+If the session times out or the connection drops, the list stays.
+
+The next time you connect to the same account, a banner shows how many messages
+are still pending. Then do one of these:
+
+1. Click **Resume** to finish the deletes or moves. The tool skips messages that
+   are already gone. If the UIDVALIDITY of a folder changed, the tool discards
+   the saved UIDs for that folder and does not act on them.
+2. Click **Discard** to clear the list. No messages change.
+
 ---
 
 ## Install

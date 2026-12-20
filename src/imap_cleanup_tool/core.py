@@ -26,6 +26,7 @@ from .targets import sender_matches
 UID_CHUNK_SIZE = 500
 GMAIL_STORE_CAP = 200  # Gmail chokes on large STORE commands.
 AI_FETCH_CHUNK = 50    # AI report header fetches: small batches = visible progress.
+CACHE_FLUSH_ROWS = 500  # Save fetched headers to the local cache every N rows.
 
 logger = logging.getLogger("imap_cleanup_tool")
 
@@ -275,13 +276,23 @@ def fetch_from_headers(conn: imaplib.IMAP4_SSL, uids: list[bytes],
                 new_rows[uid.decode()] = value
         done += len(chunk)
         logger.info("  ... fetched headers %d/%d", done, len(missing))
+        if use_cache and len(new_rows) >= CACHE_FLUSH_ROWS:
+            # Save as we go: a dropped connection keeps the headers fetched so far.
+            _cache_put(cache.put_from, account, folder, uidvalidity, new_rows)
+            new_rows = {}
 
     if use_cache and new_rows:
-        try:
-            cache.put_from(account, folder, uidvalidity, new_rows)
-        except Exception:  # pylint: disable=broad-exception-caught
-            pass
+        _cache_put(cache.put_from, account, folder, uidvalidity, new_rows)
     return results
+
+
+def _cache_put(put, account: str, folder: str, uidvalidity: str,
+               rows: dict) -> None:
+    """Write rows to the header cache; a cache error never stops the run."""
+    try:
+        put(account, folder, uidvalidity, rows)
+    except Exception:  # pylint: disable=broad-exception-caught
+        pass
 
 
 # --------------------------------------------------------------------------- #
@@ -481,11 +492,13 @@ def list_sender_subjects(conn: imaplib.IMAP4_SSL, sender: str,
 def delete_uids(conn: imaplib.IMAP4_SSL, uids: list[bytes],
                 gmail_trash: bool = False,
                 batch_size: int = UID_CHUNK_SIZE,
-                should_stop: StopCheck | None = None) -> int:
+                should_stop: StopCheck | None = None,
+                on_done: Callable[[list[bytes]], None] | None = None) -> int:
     """Mark messages for deletion in chunks; return the count processed.
 
     Normal mode flags ``\\Deleted``; Gmail mode applies the ``\\Trash`` label
-    via X-GM-LABELS (the only way to truly delete on Gmail).
+    via X-GM-LABELS (the only way to truly delete on Gmail). ``on_done`` gets
+    each chunk the server accepted.
     """
     processed = 0
     total = len(uids)
@@ -503,6 +516,8 @@ def delete_uids(conn: imaplib.IMAP4_SSL, uids: list[bytes],
                                  "+FLAGS", r"(\Deleted)")
         if status == "OK":
             processed += len(chunk)
+            if on_done is not None:
+                on_done(chunk)
         else:
             logger.warning("Failed to process a chunk of %d messages.", len(chunk))
         logger.info("  ... processed %d/%d", min(i + step, total), total)
@@ -519,7 +534,8 @@ def _supports_uidplus(conn: imaplib.IMAP4_SSL) -> bool:
 
 def flag_and_expunge(conn: imaplib.IMAP4_SSL, uids: list[bytes], *,
                      batch_size: int = UID_CHUNK_SIZE,
-                     should_stop: StopCheck | None = None) -> int:
+                     should_stop: StopCheck | None = None,
+                     on_done: Callable[[list[bytes]], None] | None = None) -> int:
     """Flag ``\\Deleted`` and EXPUNGE in batches; return the count removed.
 
     A single ``EXPUNGE`` over tens of thousands of messages can make the server
@@ -550,6 +566,8 @@ def flag_and_expunge(conn: imaplib.IMAP4_SSL, uids: list[bytes], *,
                 estatus, _ = conn.expunge()
             if estatus == "OK":
                 removed += len(chunk)
+                if on_done is not None:
+                    on_done(chunk)
             else:
                 logger.warning("EXPUNGE of a batch returned %s; continuing.",
                                estatus)
@@ -688,7 +706,8 @@ def delete_folder(conn: imaplib.IMAP4_SSL, name: str) -> str:
 
 def move_uids(conn: imaplib.IMAP4_SSL, uids: list[bytes], dest: str,
               batch_size: int = UID_CHUNK_SIZE,
-              should_stop: StopCheck | None = None) -> int:
+              should_stop: StopCheck | None = None,
+              on_done: Callable[[list[bytes]], None] | None = None) -> int:
     """Move messages to ``dest`` in chunks; return the count moved.
 
     Uses the server's ``MOVE`` command (RFC 6851) when available, otherwise
@@ -701,6 +720,7 @@ def move_uids(conn: imaplib.IMAP4_SSL, uids: list[bytes], dest: str,
     qdest = _quote_mailbox(dest)
     logger.info("%s %d message(s) to %r in batches of %d ...",
                 "Moving" if has_move else "Copying", total, dest, batch_size)
+    copied: list[bytes] = []
     for i in range(0, total, batch_size):
         _check_stop(should_stop)
         chunk = uids[i:i + batch_size]
@@ -713,11 +733,18 @@ def move_uids(conn: imaplib.IMAP4_SSL, uids: list[bytes], dest: str,
                 conn.uid("STORE", ids, "+FLAGS", r"(\Deleted)")
         if status == "OK":
             processed += len(chunk)
+            if on_done is not None:
+                if has_move:
+                    on_done(chunk)
+                else:
+                    copied.extend(chunk)
         else:
             logger.warning("Failed to move a chunk of %d message(s).", len(chunk))
         logger.info("  ... moved %d/%d", min(i + batch_size, total), total)
     if not has_move:
         conn.expunge()   # finalize the copy-then-delete move
+        if on_done is not None and copied:
+            on_done(copied)
     return processed
 
 
@@ -878,12 +905,13 @@ def _fetch_sender_meta(conn: imaplib.IMAP4_SSL, uids: list[bytes],
                                  "unsub_post": unsub_post}
             yield (sender, date_h, seen, unsub, bulk, subject, unsub_value,
                    unsub_post)
+        if use_cache and len(new_rows) >= CACHE_FLUSH_ROWS:
+            # Save as we go: a dropped connection keeps the headers fetched so far.
+            _cache_put(cache.put, account, folder, uidvalidity, new_rows)
+            new_rows = {}
 
     if use_cache and new_rows:
-        try:
-            cache.put(account, folder, uidvalidity, new_rows)
-        except Exception:  # pylint: disable=broad-exception-caught
-            pass
+        _cache_put(cache.put, account, folder, uidvalidity, new_rows)
 
     if cached:
         cached_uids = [u for u in uids if u.decode() in cached]
@@ -1368,8 +1396,13 @@ def process_folder(conn: imaplib.IMAP4_SSL, folder: str, *,
                    count_only: bool = False,
                    should_stop: StopCheck | None = None,
                    cache=None, account: str = "",
-                   exclude: set[str] | None = None) -> int:
+                   exclude: set[str] | None = None,
+                   pending=None) -> int:
     """Scan one folder and act on matching messages. Returns count acted on.
+
+    With ``pending`` (a pending.PendingStore) a real run saves the matched UIDs
+    before it acts and removes each batch the server accepts. If the connection
+    drops, :func:`resume_pending` can finish the rest without matching again.
 
     The action is delete (default), Gmail-trash (``gmail_trash``), or **move**
     to ``dest_folder`` (``move``). Two matching sources, mutually exclusive:
@@ -1394,7 +1427,9 @@ def process_folder(conn: imaplib.IMAP4_SSL, folder: str, *,
     if status != "OK":
         logger.error("Cannot open folder %r - skipping.", folder)
         return 0
-    uidvalidity = _read_uidvalidity(conn) if cache is not None else ""
+    need_uv = cache is not None or (pending is not None and not dry_run
+                                     and not count_only)
+    uidvalidity = _read_uidvalidity(conn) if need_uv else ""
 
     if search_argument:
         matched = sorted(search_rule(conn, search_argument), key=int)
@@ -1442,24 +1477,143 @@ def process_folder(conn: imaplib.IMAP4_SSL, folder: str, *,
         return len(matched)
 
     if move:
-        processed = move_uids(conn, matched, dest_folder, batch_size, should_stop)
-        logger.info("Moved %d message(s) from %r to %r.",
-                    processed, folder, dest_folder)
-        return processed
+        action = "move"
+    elif gmail_trash:
+        action = "gmail_trash"
+    elif expunge:
+        action = "expunge"
+    else:
+        action = "delete"
+    on_done = _pending_tracker(pending, account, folder, uidvalidity, action,
+                               matched, dest_folder or "")
+    try:
+        processed = _act_on_uids(conn, folder, matched, action,
+                                 dest_folder or "", batch_size, should_stop,
+                                 on_done)
+    except StopRequested:
+        # A deliberate Stop is not an interruption to resume.
+        _pending_forget(pending, account, folder, uidvalidity)
+        raise
+    # Finished normally: batches the server refused are not worth a resume.
+    _pending_forget(pending, account, folder, uidvalidity)
+    return processed
 
-    if gmail_trash:
-        processed = delete_uids(conn, matched, gmail_trash=True,
-                                batch_size=batch_size, should_stop=should_stop)
+
+def _act_on_uids(conn: imaplib.IMAP4_SSL, folder: str, uids: list[bytes],
+                 action: str, dest: str, batch_size: int,
+                 should_stop: StopCheck | None,
+                 on_done: Callable[[list[bytes]], None] | None) -> int:
+    """Do one action (delete / expunge / gmail_trash / move) on ``uids``."""
+    if action == "move":
+        processed = move_uids(conn, uids, dest, batch_size, should_stop,
+                              on_done=on_done)
+        logger.info("Moved %d message(s) from %r to %r.", processed, folder, dest)
+    elif action == "gmail_trash":
+        processed = delete_uids(conn, uids, gmail_trash=True,
+                                batch_size=batch_size, should_stop=should_stop,
+                                on_done=on_done)
         logger.info("Moved %d message(s) to Gmail Trash from %r.",
                     processed, folder)
-    elif expunge:
+    elif action == "expunge":
         # Flag + expunge in batches so a huge single EXPUNGE can't time out.
-        processed = flag_and_expunge(conn, matched, batch_size=batch_size,
-                                     should_stop=should_stop)
+        processed = flag_and_expunge(conn, uids, batch_size=batch_size,
+                                     should_stop=should_stop, on_done=on_done)
         logger.info("Flagged + expunged %d message(s) in %r (permanent removal).",
                     processed, folder)
     else:
-        processed = delete_uids(conn, matched, batch_size=batch_size,
-                                should_stop=should_stop)
+        processed = delete_uids(conn, uids, batch_size=batch_size,
+                                should_stop=should_stop, on_done=on_done)
         logger.info("Flagged %d message(s) as deleted in %r.", processed, folder)
     return processed
+
+
+def _pending_tracker(pending, account: str, folder: str, uidvalidity: str,
+                     action: str, uids: list[bytes], dest: str):
+    """Save ``uids`` as pending; return an ``on_done`` that removes a batch.
+
+    Store errors never stop the real work: the run goes on without tracking.
+    """
+    if pending is None or not uidvalidity:
+        return None
+    try:
+        pending.add(account, folder, uidvalidity, action,
+                    [u.decode() for u in uids], dest)
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.warning("Could not save the matched messages for resume (%s).",
+                       exc)
+        return None
+
+    def on_done(chunk: list[bytes]) -> None:
+        try:
+            pending.remove(account, folder, uidvalidity,
+                           [u.decode() for u in chunk])
+        except Exception:  # pylint: disable=broad-exception-caught
+            pass
+    return on_done
+
+
+def _pending_forget(pending, account: str, folder: str,
+                    uidvalidity: str) -> None:
+    if pending is None or not uidvalidity:
+        return
+    try:
+        pending.clear(account, folder, uidvalidity)
+    except Exception:  # pylint: disable=broad-exception-caught
+        pass
+
+
+def _existing_uids(conn: imaplib.IMAP4_SSL, uids: list[bytes],
+                   should_stop: StopCheck | None = None) -> list[bytes]:
+    """Return the subset of ``uids`` that still exist in the selected folder."""
+    found: set[bytes] = set()
+    for i in range(0, len(uids), UID_CHUNK_SIZE):
+        _check_stop(should_stop)
+        chunk = uids[i:i + UID_CHUNK_SIZE]
+        status, data = conn.uid("SEARCH", None, "UID", b",".join(chunk).decode())
+        if status == "OK" and data and data[0]:
+            found.update(data[0].split())
+    return [u for u in uids if u in found]
+
+
+def resume_pending(conn: imaplib.IMAP4_SSL, pending, account: str, *,
+                   batch_size: int = UID_CHUNK_SIZE,
+                   should_stop: StopCheck | None = None) -> int:
+    """Finish the actions saved by an interrupted run. Returns the count done.
+
+    For each saved folder: open it, make sure ``UIDVALIDITY`` did not change,
+    skip UIDs that no longer exist, then do the saved action in batches. Each
+    batch the server accepts leaves the store, so a second drop can resume
+    again from that point.
+    """
+    total = 0
+    for g in pending.groups(account):
+        folder, uv, action, dest = (g["folder"], g["uidvalidity"],
+                                    g["action"], g["dest"])
+        _check_stop(should_stop)
+        status, _ = conn.select(_quote_mailbox(folder), readonly=False)
+        if status != "OK":
+            logger.warning("Cannot open folder %r - its %d saved message(s) "
+                           "stay pending.", folder, len(g["uids"]))
+            continue
+        current = _read_uidvalidity(conn)
+        if current != uv:
+            logger.warning("Folder %r changed on the server (UIDVALIDITY %s -> "
+                           "%s); discarding its %d saved message(s).",
+                           folder, uv, current, len(g["uids"]))
+            pending.clear(account, folder, uv)
+            continue
+        uids = [u.encode() for u in g["uids"]]
+        alive = _existing_uids(conn, uids, should_stop)
+        logger.info("Resuming %s of %d message(s) in %r (%d already gone).",
+                    action.replace("_", " "), len(alive), folder,
+                    len(uids) - len(alive))
+        if not alive:
+            pending.clear(account, folder, uv)
+            continue
+
+        def on_done(chunk: list[bytes], _f=folder, _uv=uv) -> None:
+            pending.remove(account, _f, _uv, [u.decode() for u in chunk])
+        total += _act_on_uids(conn, folder, alive, action, dest, batch_size,
+                              should_stop, on_done)
+        pending.clear(account, folder, uv)
+    return total

@@ -128,6 +128,31 @@ class ExcludeFailClosedTests(unittest.TestCase):
         self.assertEqual(core._apply_exclude(C(), [b"1", b"2"], {"k@x.dk"}),
                          [b"1"])
 
+    def test_split_exclude_forms(self):
+        addrs, doms = core.split_exclude(
+            {"Boss@Work.com", "@charlotte.edu", "*@a.org", "*.b.net", "c.io", ""})
+        self.assertEqual(addrs, {"boss@work.com"})
+        self.assertEqual(doms, {"charlotte.edu", "a.org", "b.net", "c.io"})
+
+    def test_domain_exclude_matches_domain_and_subdomains_only(self):
+        froms = {b"1": "A <a@charlotte.edu>", b"2": "b@mail.charlotte.edu",
+                 b"3": "c@notcharlotte.edu", b"4": "d@charlotte.education",
+                 b"5": "e@other.com"}
+
+        class C:
+            literal = None
+
+            def uid(self, cmd, *a):
+                if cmd == "SEARCH":     # substring superset, like a real server
+                    hits = [u for u, f in froms.items() if "charlotte.edu" in f]
+                    return ("OK", [b" ".join(hits)])
+                uids = a[0].split(b",")
+                return ("OK", [(b"%s (UID %s BODY[...] {1}" % (u, u),
+                                f"From: {froms[u]}\r\n".encode()) for u in uids])
+
+        kept = core._apply_exclude(C(), list(froms), {"@charlotte.edu"})
+        self.assertEqual(kept, [b"3", b"4", b"5"])
+
 
 class RuleAndFolderTests(unittest.TestCase):
     def test_nonascii_rule_raises_rule_error(self):

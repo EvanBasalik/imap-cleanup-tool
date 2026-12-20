@@ -182,6 +182,14 @@ class AiReportTests(unittest.TestCase):
             exclude={"a@b.com"})
         self.assertEqual(rep["total_senders"], 0)
 
+    def test_domain_exclusion_skips_domain_and_subdomains(self):
+        msgs = [{"from": f, "date": "", "subject": "x", "seen": False}
+                for f in ("a@charlotte.edu", "b@mail.charlotte.edu",
+                          "c@notcharlotte.edu")]
+        rep = self._report(msgs, threshold=0, exclude={"@charlotte.edu"})
+        self.assertEqual([s["sender"] for s in rep["senders"]],
+                         ["c@notcharlotte.edu"])
+
     def test_weights_can_be_overridden(self):
         msgs = [{"from": "x@y.com", "date": "", "subject": "s", "seen": False,
                  "unsub": True}]

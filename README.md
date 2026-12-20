@@ -393,6 +393,11 @@ address included too, and add any other senders to skip (one per line). On the C
 the same default applies - pass `--ai-include-self` to include your own address,
 or `--ai-exclude ADDR` to skip more.
 
+An entry can be a full address or a domain. Start a domain entry with `@`, for
+example `@charlotte.edu`. This entry skips mail from `*@charlotte.edu` and from
+every subdomain, such as `*@mail.charlotte.edu`. It does not skip
+`*@notcharlotte.edu`. A bare `charlotte.edu` works the same way.
+
 The web app saves the Exclude box in your browser, so the list comes back when you
 reload the page. Click **Clear** above the box to empty the list.
 
@@ -688,7 +693,7 @@ python -m unittest discover -s tests -v
 | `--ai-model NAME` | Saved (non-encrypted) LLM model config to use for `--ai-cleanup`. |
 | `--ai-threshold N` | Heuristic spam-score threshold 0-10 (default 6). |
 | `--ai-sample N` | Sample emails per flagged sender (default 5). |
-| `--ai-exclude ADDR` | Extra sender to exclude from the report (repeatable). Your own address is excluded by default. |
+| `--ai-exclude ADDR` | Extra sender to exclude from the report (repeatable). Use `@domain.com` to exclude a domain and its subdomains. Your own address is excluded by default. |
 | `--ai-include-self` | Include your own mailbox address in the report (by default it is excluded). |
 | `--ai-weight KEY=VALUE` | Override a heuristic weight (repeatable): `list_unsubscribe`, `unread_ratio`, `bulk`, `sender_pattern`, `frequency`. |
 | `--ai-report-only` | Build the report (and LLM verdicts if `--ai-model` is given) but delete nothing; a model is optional. |

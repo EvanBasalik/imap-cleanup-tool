@@ -360,11 +360,11 @@ tailwind.config = { theme: { extend: {
         <p class="text-[11px] text-muted mt-2">Rules match <b>server-side</b> (substring), so a domain also matches its subdomains and partials - and <code>*@</code> is not special here. For an <b>exact</b> domain with no subdomains, use a <b>Target list</b> with <code>*@domain.com</code> and scan mode <b>"full"</b>.</p>
       </div>
       <div class="mt-3">
-        <label class="text-xs text-muted flex items-center mb-1">Exclude addresses (one per line)
-          <span class="tip"><span class="ic">i</span><span class="bub">Senders to <b>skip</b>. With <b>AI Cleanup</b> they are left out of the analysis; in <b>manual</b> mode they are excluded from <b>Count</b>, <b>Run</b>, <b>Export</b> and <b>List senders</b> (not <b>Empty folder</b>, which deletes everything). Your own mailbox address is <b>pre-filled on connect</b> - remove it to include your own mail too. One address per line. The list is <b>saved in this browser</b> and comes back when you reload the page. Use <b>Clear</b> to empty it.</span></span>
+        <label class="text-xs text-muted flex items-center mb-1">Exclude senders or domains (one per line)
+          <span class="tip"><span class="ic">i</span><span class="bub">Senders to <b>skip</b>. With <b>AI Cleanup</b> they are left out of the analysis; in <b>manual</b> mode they are excluded from <b>Count</b>, <b>Run</b>, <b>Export</b> and <b>List senders</b> (not <b>Empty folder</b>, which deletes everything). Your own mailbox address is <b>pre-filled on connect</b> - remove it to include your own mail too. One entry per line: a full address (<code>boss@work.com</code>) or a domain (<code>@charlotte.edu</code>). A domain entry skips <code>*@charlotte.edu</code> and every subdomain, such as <code>*@mail.charlotte.edu</code>. The list is <b>saved in this browser</b> and comes back when you reload the page. Use <b>Clear</b> to empty it.</span></span>
           <button id="btnClearExclude" type="button" class="ml-auto text-xs text-danger hover:underline">Clear</button>
         </label>
-        <textarea id="aiExclude" rows="2" class="field console" placeholder="me@example.com&#10;boss@work.com"></textarea>
+        <textarea id="aiExclude" rows="2" class="field console" placeholder="me@example.com&#10;@charlotte.edu"></textarea>
       </div>
       </div><!-- /matchSection -->
 

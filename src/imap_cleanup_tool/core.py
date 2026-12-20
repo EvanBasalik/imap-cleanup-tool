@@ -944,7 +944,7 @@ def build_ai_report(conn: imaplib.IMAP4_SSL, folders: list[str], *,
     Local-only: no network, no LLM.
     """
     weights = {**DEFAULT_WEIGHTS, **(weights or {})}
-    exclude = {e.strip().lower() for e in (exclude or set()) if e.strip()}
+    exclude, exclude_domains = split_exclude(exclude)
     has_filter = bool(search_argument or addresses or domains or exact_domains)
     agg: dict[str, dict] = {}
     for folder in folders:
@@ -978,7 +978,8 @@ def build_ai_report(conn: imaplib.IMAP4_SSL, folders: list[str], *,
                 unsub_post) in _fetch_sender_meta(
                 conn, uids, batch_size, should_stop, cache=cache,
                 account=account, folder=folder, uidvalidity=uidvalidity):
-            if sender.lower() in exclude:
+            if (sender.lower() in exclude
+                    or sender_in_domains(sender, exclude_domains)):
                 continue
             s = agg.setdefault(sender, {"count": 0, "unread": 0, "unsub": False,
                                         "bulk": False, "dates": [], "samples": [],
@@ -1104,30 +1105,86 @@ def _per_week(date_headers: list[str], count: int) -> float:
 # Export / import full messages (mbox)                                          #
 # --------------------------------------------------------------------------- #
 
+def split_exclude(exclude) -> tuple[set[str], set[str]]:
+    """Split exclude entries into (addresses, domains).
+
+    ``@example.com``, ``*@example.com``, ``*.example.com`` and a bare
+    ``example.com`` are domain entries. A domain entry matches the domain
+    itself and every subdomain. Any other entry with an ``@`` is an address.
+    """
+    addrs: set[str] = set()
+    domains: set[str] = set()
+    for raw in exclude or ():
+        e = (raw or "").strip().lower()
+        if e.startswith("*"):
+            e = e[1:]
+        if e.startswith("@") or e.startswith("."):
+            e = e[1:]
+            if e and "@" not in e:
+                domains.add(e.strip("."))
+        elif "@" in e:
+            addrs.add(e)
+        elif e:
+            domains.add(e.strip("."))
+    domains.discard("")
+    return addrs, domains
+
+
+def sender_in_domains(sender: str, domains) -> bool:
+    """True if the sender's domain is one of ``domains`` or a subdomain of one."""
+    if not sender or "@" not in sender or not domains:
+        return False
+    dom = sender.rsplit("@", 1)[1].lower()
+    return any(dom == d or dom.endswith("." + d) for d in domains)
+
+
 def _apply_exclude(conn: imaplib.IMAP4_SSL, uids, exclude, should_stop=None):
-    """Drop UIDs whose sender is in ``exclude`` (one SEARCH FROM per address).
+    """Drop UIDs whose sender is in ``exclude``.
+
+    Addresses use one SEARCH FROM each. A domain entry (``@example.com``) uses
+    SEARCH FROM on the domain to find candidates, then reads their From headers
+    and keeps only an exact domain or subdomain match.
 
     Logs the **net** effect on the matched set (not the folder-wide From count),
     so the output reads clearly.
     """
-    addrs = sorted({a for a in (exclude or set()) if a})
-    if not addrs or not uids:
+    addr_set, dom_set = split_exclude(exclude)
+    addrs, doms = sorted(addr_set), sorted(dom_set)
+    if not (addrs or doms) or not uids:
         return uids
-    logger.info("Skipping any message from the exclude list (%d address(es)): %s",
-                len(addrs), ", ".join(addrs))
+    shown = addrs + ["@" + d for d in doms]
+    logger.info("Skipping any message from the exclude list (%d entr%s): %s",
+                len(shown), "y" if len(shown) == 1 else "ies", ", ".join(shown))
     drop: set[bytes] = set()
-    for addr in addrs:
+
+    def _search(term: str) -> list[bytes]:
         _check_stop(should_stop)
-        status, data = _search_from(conn, addr)
+        status, data = _search_from(conn, term)
         if status != "OK":
             # Fail CLOSED: if we cannot tell which messages are protected, we
             # must not act on the folder at all (acting would ignore the exclude
             # list and could delete/move mail the user asked us to keep).
             raise RuntimeError(
-                f"Could not check the exclude list for {addr!r} (the server "
+                f"Could not check the exclude list for {term!r} (the server "
                 f"answered {status}); stopping so no excluded mail is touched.")
-        if data and data[0]:
-            drop.update(data[0].split())
+        return data[0].split() if data and data[0] else []
+
+    for addr in addrs:
+        drop.update(_search(addr))
+    if doms:
+        wanted = set(uids)
+        candidates: set[bytes] = set()
+        for dom in doms:
+            candidates.update(u for u in _search(dom) if u in wanted)
+        candidates -= drop
+        if candidates:
+            ordered = sorted(candidates, key=int)
+            headers = fetch_from_headers(conn, ordered, should_stop=should_stop)
+            for u in ordered:
+                if u not in headers:
+                    drop.add(u)   # fail closed: unknown sender stays protected
+                elif sender_in_domains(extract_sender_email(headers[u]), dom_set):
+                    drop.add(u)
     kept = [u for u in uids if u not in drop]
     removed = len(uids) - len(kept)
     if removed:

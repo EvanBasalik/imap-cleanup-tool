@@ -91,7 +91,8 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--ai-exclude", metavar="ADDR", action="append",
                         default=[],
                         help="Extra sender to exclude from the AI report "
-                             "(repeatable). Your own address is excluded by "
+                             "(repeatable). Use @domain.com to exclude a domain "
+                             "and its subdomains. Your own address is excluded by "
                              "default unless --ai-include-self is given.")
     parser.add_argument("--ai-include-self", action="store_true",
                         help="Include your own mailbox address in the AI report "

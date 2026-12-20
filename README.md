@@ -1295,6 +1295,9 @@ Bulk **Unsubscribe** processes remaining links one at a time.
 If **Browser control** is off when some senders need a page, the app asks whether to open them with Playwright.
 The app saves the three browser options in your browser, so they stay selected after a reload.
 At most three windows stay open.
+When three windows are open, the batch waits for you to close one. After 15 minutes, the batch stops.
+At the end of a batch, the app downloads `manual-unsubscribe-<date>-<time>.md`.
+This Markdown checklist lists each page that failed, needs a check, or did not open, with the link and the reason.
 
 With auto-submit, the app works through a page in up to five steps:
 

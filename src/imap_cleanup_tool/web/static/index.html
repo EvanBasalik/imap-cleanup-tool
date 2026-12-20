@@ -2861,6 +2861,34 @@ async function openUnsubscribePage(url, opts={}){
     return null;
   }
 }
+// A Markdown checklist of the pages that the batch did not finish.
+function buildManualUnsubMarkdown(rows, meta){
+  const clean=s=>String(s||'').replace(/[\r\n]+/g,' ').replace(/([\\`*_\[\]<>|])/g,'\\$1').trim();
+  const lines=['# Manual unsubscribe list','',
+    '- Account: '+clean(meta.account||'(not set)'),
+    '- Created: '+meta.created,
+    '- Pages: '+rows.length+' of '+meta.total+' did not finish automatically.','',
+    'Open each link, finish the unsubscribe steps, and then check the box.',''];
+  const groups=[['failed','Failed'],['check','Needs a check or a manual action'],['not-opened','Not opened']];
+  for(const [key,title] of groups){
+    const part=rows.filter(r=>r.kind===key);
+    if(!part.length) continue;
+    lines.push('## '+title+' ('+part.length+')','');
+    for(const r of part){
+      lines.push('- [ ] **'+clean(r.address)+'**: <'+String(r.url).replace(/[<>\s]/g,encodeURIComponent)+'>');
+      if(r.reason) lines.push('  - Reason: '+clean(r.reason));
+    }
+    lines.push('');
+  }
+  return lines.join('\n');
+}
+function downloadText(name, text, type){
+  const link=document.createElement('a');
+  link.href=URL.createObjectURL(new Blob([text],{type}));
+  link.download=name;
+  document.body.appendChild(link); link.click(); link.remove();
+  setTimeout(()=>URL.revokeObjectURL(link.href),60000);
+}
 async function unsubscribeManualInBrowser(items, opts={}){
   const autoSubmit=$('unsubAutoSubmit').checked;
   if(!opts.skipConfirm && !(await confirmDialog({title:'Open the unsubscribe pages?',
@@ -2868,6 +2896,8 @@ async function unsubscribeManualInBrowser(items, opts={}){
       '\n\nLogin pages, CAPTCHA, and unclear forms need manual action. At most 3 windows stay open.',
     okText:'Open pages'}))) return;
   let confirmed=0, waiting=0, failed=0, i=0, stalled=false;
+  const leftover=[];
+  const keep=(item,kind,reason)=>{ leftover.push({address:item.address,url:item.url,kind,reason}); log('[unsubscribe] '+item.address+': '+reason); };
   // How long the batch waits for the user to close a window when 3 are open.
   const WINDOW_WAIT_SECS=900;
   for(;i<items.length && !stalled;i++){
@@ -2881,12 +2911,12 @@ async function unsubscribeManualInBrowser(items, opts={}){
         const state=await openUnsubscribePage(item.url,{address:item.address,confirmed:true,quiet:true,waitClose:true,
           onProgress:(what,secs)=>show(what,secs)});
         if(state && state.status==='confirmed') confirmed++;
-        else if(!state || state.status==='error'){ failed++; log('[unsubscribe] '+item.address+': '+(state?state.message:'No result.')); }
-        else { waiting++; log('[unsubscribe] '+item.address+': '+state.message); }
+        else if(!state || state.status==='error'){ failed++; keep(item,'failed',state?state.message:'No result.'); }
+        else { waiting++; keep(item,'check',state.message); }
         break;
       }catch(e){
         if(!/Close an unsubscribe window/i.test(e.message)){
-          failed++; log('[unsubscribe] '+item.address+': '+e.message); break;
+          failed++; keep(item,'failed',e.message); break;
         }
         if(waited>=WINDOW_WAIT_SECS){ stalled=true; i--; break; }
         show('3 browser windows are open. Finish a page and close its window to continue',waited);
@@ -2895,10 +2925,27 @@ async function unsubscribeManualInBrowser(items, opts={}){
       }
     }
   }
+  for(const item of items.slice(i)) leftover.push({address:item.address,url:item.url,kind:'not-opened',
+    reason:stalled?'The batch stopped before it opened this page.':''});
+  const now=new Date(), pad=n=>String(n).padStart(2,'0');
+  const stamp=now.getFullYear()+pad(now.getMonth()+1)+pad(now.getDate())+'-'+pad(now.getHours())+pad(now.getMinutes());
+  const fileName='manual-unsubscribe-'+stamp+'.md';
+  const markdown=leftover.length?buildManualUnsubMarkdown(leftover,
+    {account:($('user').value||'').trim(), created:now.toLocaleString(), total:items.length}):'';
   spamMsg('Browser unsubscribe: '+confirmed+' confirmed, '+waiting+' need a check or manual action, '+failed+' failed, '+(items.length-i)+' not opened.'+
     (stalled?' The batch stopped because 3 windows stayed open for '+(WINDOW_WAIT_SECS/60)+' minutes. Close them and run the batch again.':'')+
-    ((waiting||failed)?' The Log panel has the reason for each page.':''),
+    (markdown?' The app downloaded '+fileName+'. It lists each page to finish by hand, with the reason.':''),
     (failed || waiting || i<items.length)?'text-warn':'text-ok');
+  if(markdown){
+    downloadText(fileName, markdown, 'text/markdown');
+    const holder=$('spamMsg').querySelector('span');
+    if(holder){
+      const again=document.createElement('button');
+      again.type='button'; again.className='ml-2 underline'; again.textContent='Download the list again';
+      again.onclick=()=>downloadText(fileName, markdown, 'text/markdown');
+      holder.appendChild(again);
+    }
+  }
   loadSpam();
 }
 $('unsubBrowserControl').onchange=()=>{

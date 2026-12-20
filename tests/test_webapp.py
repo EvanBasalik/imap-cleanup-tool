@@ -177,6 +177,29 @@ class WebApiTests(unittest.TestCase):
         self.assertEqual(self.client.get(
             "/api/spam-unsubscribe-progress/other-sid").status_code, 440)
 
+    def test_spam_unsubscribe_reports_smtp_login_failure(self):
+        from imap_cleanup_tool import webapp, unsubscribe
+
+        sess = webapp.Session("sid-unsub-smtp", None, "imap.x.com", 993, "u@x.com")
+        targets = [{"address": "news@x.com", "mailto": "mailto:u@x.com", "oneclick": True,
+                    "http": "https://x.com/u"}]
+        error = webapp.notifications.NotifyError(
+            "SMTP connection failed: (535, b'5.7.139 Authentication unsuccessful')")
+        with mock.patch.dict(webapp._SESSIONS, {sess.sid: sess}), \
+                mock.patch.object(webapp.spamstore, "unsub_targets", return_value=targets), \
+                mock.patch.object(webapp.spamstore, "mark_unsubscribed"), \
+                mock.patch.object(webapp.notifications, "has_active_profile",
+                                  return_value=True), \
+                mock.patch.object(webapp.notifications, "open_active_sender",
+                                  side_effect=error), \
+                mock.patch.object(unsubscribe, "http_one_click", return_value=True):
+            body = self.client.post("/api/spam-unsubscribe", json={
+                "sid": sess.sid, "addresses": ["news@x.com"]}).json()
+        self.assertEqual(body["unsubscribed"], ["news@x.com"])
+        self.assertEqual(body["emails_sent"], 0)
+        self.assertIn("5.7.139", body["smtp_error"])
+        self.assertIn("OAuth", body["smtp_error"])
+
     def test_browser_ai_help_needs_a_local_model(self):
         from imap_cleanup_tool import webapp, unsubscribe_browser
 

@@ -1837,6 +1837,8 @@ def create_app():
         sender = None
         sender_err = ""        # set once if opening the SMTP connection fails
         rate_limited = False
+        send_err = ""          # the last error from a failed unsubscribe email
+        emails_sent = 0
         for index, t in enumerate(targets, 1):
             addr = t["address"]
             progress.update(index=index, address=addr)
@@ -1870,6 +1872,7 @@ def create_app():
                             done.append(addr)
                             spamstore.mark_unsubscribed(sess.user, addr, "email",
                                                         "unsubscribe email sent", now)
+                            emails_sent += 1
                             done_it = True
                             time.sleep(0.2)        # gentle pacing between sends
                         except notifications.RateLimitError as exc:
@@ -1877,6 +1880,7 @@ def create_app():
                             reason = str(exc)      # stop emailing; report the rest
                         except notifications.NotifyError as exc:
                             reason = str(exc)      # try the link below
+                            send_err = reason
             # 2) no mailto, or the email send errored: use the https link if any
             #    (RFC 8058 one-click if advertised, else a manual confirmation page)
             if not done_it and t["http"]:
@@ -1902,13 +1906,22 @@ def create_app():
         if rate_limited:
             core.logger.warning("Unsubscribe: the SMTP server started rate-limiting; "
                                 "stopped sending and reported the rest as pending.")
+        smtp_error = sender_err or send_err
+        if smtp_error:
+            if "5.7.139" in smtp_error or "basic authentication" in smtp_error.lower():
+                smtp_error += (" Microsoft blocks password login for SMTP on this account."
+                               " In Notifications, make an OAuth (Sign in with Microsoft)"
+                               " SMTP profile active.")
+            core.logger.warning("Unsubscribe: the unsubscribe emails were not sent: %s",
+                                smtp_error)
         core.logger.info("Unsubscribe: %d auto, %d to open by hand, %d failed, "
                          "%d skipped (already done).",
                          len(done), len(manual), len(failed), skipped)
         return {"unsubscribed": done, "manual": manual, "failed": failed,
                 "skipped": skipped, "requested": len(body.addresses or []),
                 "with_method": len(targets) + skipped,
-                "rate_limited": rate_limited}
+                "rate_limited": rate_limited,
+                "emails_sent": emails_sent, "smtp_error": smtp_error}
 
     @app.get("/api/spam-unsubscribe-progress/{sid}")
     def spam_unsubscribe_progress(sid: str) -> dict[str, Any]:

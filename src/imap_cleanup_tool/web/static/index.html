@@ -3057,7 +3057,8 @@ if($('spamUnsub')) $('spamUnsub').onclick=async()=>{
     }
     if(noMethod) msg+='; '+noMethod+' had no unsubscribe info (run a fresh AI report to detect it)';
     if(r.rate_limited) msg+='. ⚠️ Your mail server hit a sending limit, so the remaining unsubscribe emails were not sent';
-    const warn = !!(failed || r.rate_limited);
+    if(r.smtp_error) msg+='. ⚠️ The app could not send unsubscribe emails ('+(r.emails_sent||0)+' sent). Senders with a link used the link instead. SMTP error: '+r.smtp_error;
+    const warn = !!(failed || r.rate_limited || r.smtp_error);
     // The rate-limited leftovers were NOT marked done, so they're still "auto".
     // Keep them selected and show the "auto" filter, so after a short wait the
     // user just clicks Unsubscribe again - no need to re-find/re-select them.

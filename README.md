@@ -1364,6 +1364,13 @@ almost all senders rely on the To token, this works regardless of the From; a
 **few** senders verify the From matches the originally-subscribed mailbox - for
 those, use an **SMTP profile for the same mailbox you are cleaning**.
 
+If the SMTP login or a send fails, the summary shows the SMTP error and the number of
+emails sent. For Outlook.com and Hotmail, Microsoft rejects password login for SMTP
+(error `5.7.139`). Make an **OAuth** (Sign in with Microsoft) SMTP profile active instead.
+To make sure that the app sent an email, look in the **Sent** folder of the mailbox
+that the active SMTP profile uses. The **Unsub** column also shows `✓ done` with the
+method `email` for each sent email.
+
 So the result is **automatic for most, plus open-the-page for the rest**. The
 **Unsub** column shows the state per sender:
 

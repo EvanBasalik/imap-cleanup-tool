@@ -332,6 +332,11 @@ def run_steps(page, email_address: str, auto_submit: bool, chooser=None,
                 return "manual", problem
             if filled:
                 return "filled", "The email field is filled. Submit the form on the page."
+            control, _ = pick_action(_collect_controls(page), page.url, False)
+            if control is not None:
+                return "manual", (
+                    f'The page is ready. Click "{control["label"]}" on the page, or turn on '
+                    '"Submit the unsubscribe form automatically" so the app clicks it.')
             return "manual", "Use the controls on the page to unsubscribe."
         if clock() > deadline:
             break

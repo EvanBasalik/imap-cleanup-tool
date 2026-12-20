@@ -150,6 +150,14 @@ class StepTests(unittest.TestCase):
         self.assertEqual(self.run_flow(flow, auto_submit=False)[0], "filled")
         self.assertEqual(flow.acted, [])
 
+    def test_fill_only_mode_names_the_button_when_email_is_prefilled(self):
+        flow = FakeFlow(self, [{"text": "Unsubscribe", "controls": [button(0, "Unsubscribe")]}])
+        status, message = self.run_flow(flow, auto_submit=False)
+        self.assertEqual(status, "manual")
+        self.assertIn('Click "Unsubscribe"', message)
+        self.assertIn("Submit the unsubscribe form automatically", message)
+        self.assertEqual(flow.acted, [])
+
     def test_manual_and_ambiguous_pages_never_click(self):
         cases = {
             "captcha": dict(manual=True),

@@ -82,8 +82,9 @@ features are optional extras (see [Install](#install)).
   per-job logs.
 
 > ⚠️ Deleting email is destructive. Always do a `--dry-run` first. Without
-> `--expunge`, messages are only flagged deleted (often hidden by the client
-> but recoverable until expunged).
+> `--expunge`, messages move to the server's Deleted / Trash folder, where you
+> can get them back. If the server has no such folder, they are only flagged
+> deleted.
 
 ---
 
@@ -221,8 +222,8 @@ Then, in the browser:
 > [Remote / headless server](#remote--headless-server-ssh-port-forwarding).
 
 > ⚠️ Deleting email is destructive. Keep dry-run on until the count and log look
-> right. Without *Expunge*, messages are only flagged deleted (often hidden by
-> the client but recoverable until expunged).
+> right. Without *Expunge*, messages move to the server's Deleted / Trash
+> folder, where you can get them back.
 
 ---
 
@@ -381,8 +382,14 @@ running with the option **off** (then every flagged sender is re-evaluated by th
 LLM).
 
 AI Cleanup deletes the **same way as a normal run**: on a regular server the
-messages are flagged `\Deleted` and, if you tick **Expunge**, immediately removed
-for good (otherwise they linger until an expunge). On **Gmail** they are moved to
+messages move to the server's **Deleted / Trash** folder (found by its
+special-use `\Trash` flag), so you can get them back. If you tick **Expunge**,
+they are removed for good. A bare `\Deleted` flag is only the fallback when the
+server has no Trash folder, because Outlook.com / Exchange keep flagged mail in
+place. **Flag senders as spam -> move + delete** also moves the rest of the mail
+to Deleted, not a permanent delete. If Outlook.com does not find a full address
+with `SEARCH FROM`, the tool searches the local part and the domain separately
+and keeps only the messages whose From address is an exact match. On **Gmail** they are moved to
 the **Trash** and are not permanently gone until the Trash is emptied (the UI
 reminds you and offers to set that up - see [Gmail notes](#gmail-notes)). On the
 CLI add `--expunge` for permanent removal.

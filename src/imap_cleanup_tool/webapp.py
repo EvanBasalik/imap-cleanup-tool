@@ -2001,7 +2001,7 @@ def create_app():
             if update.get("phase") == "report":
                 progress["moved"] = moved + update.get("moved", 0)
                 progress["with_mail"] = len(hit) + update.get("with_mail", 0)
-            elif update.get("phase") in ("expunge", "gmail_trash", "delete"):
+            elif update.get("phase") in ("expunge", "gmail_trash", "delete", "move"):
                 progress["deleted"] = deleted + update.get("index", 0)
 
         # Send the core log lines of this request to the session log too.
@@ -2029,7 +2029,9 @@ def create_app():
                     if delete:
                         deleted += core.process_folder(
                             sess.conn, folder, addresses=addrs, dry_run=False,
-                            expunge=not gmail, gmail_trash=gmail,
+                            # Delete = move to the Deleted / Trash folder
+                            # (recoverable), not a permanent expunge.
+                            gmail_trash=gmail,
                             batch_size=core.UID_CHUNK_SIZE, scan_mode="search",
                             account=sess.user, pending=_pending_store(),
                             progress=report)

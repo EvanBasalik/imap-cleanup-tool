@@ -527,12 +527,12 @@ tailwind.config = { theme: { extend: {
       <!-- Run options: Expunge + Dry-run both apply to the Run -->
       <label class="flex items-center justify-between text-sm py-1.5">
         <span class="flex items-center">Expunge (remove permanently)
-          <span class="tip"><span class="ic">i</span><span class="bub" style="border-color:#ff5d73">⚠️ Permanently removes flagged messages. Without it, messages are only flagged <code>\\Deleted</code> (hidden but recoverable until expunged). Applies to both manual runs and AI Cleanup.</span></span>
+          <span class="tip"><span class="ic">i</span><span class="bub" style="border-color:#ff5d73">⚠️ Permanently removes flagged messages. Without it, messages move to the server <b>Deleted / Trash</b> folder (recoverable). Applies to both manual runs and AI Cleanup.</span></span>
         </span>
         <input id="expunge" type="checkbox">
       </label>
       <p id="expungeNote" class="hidden text-[11px] text-warn -mt-1 mb-1">⚠️ <b>Disabled on Gmail</b> (no effect here): Gmail <b>auto-expunges</b> deleted messages itself. With “Gmail: move to Trash” they go to the Trash - then, <b>after the run</b>, select <code>[Gmail]/Trash</code> and use <b>Empty folder</b> to remove them for good.</p>
-      <p id="expungeEnabledNote" class="hidden text-[11px] text-muted -mt-1 mb-1">Removes the flagged messages <b>permanently</b>. Without it they are only flagged <code>\\Deleted</code> - <b>not every server</b> drops those on its own, so they can linger until expunged. Applies to manual runs and AI Cleanup.</p>
+      <p id="expungeEnabledNote" class="hidden text-[11px] text-muted -mt-1 mb-1">Removes the flagged messages <b>permanently</b>. Without it they move to the server <b>Deleted / Trash</b> folder, where you can get them back. Applies to manual runs and AI Cleanup.</p>
       <p id="expungeReportNote" class="hidden text-[11px] text-muted -mt-1 mb-1"><b>Not used in Report only</b> - the report deletes nothing, so there is nothing to expunge.</p>
 
       <div id="dryRunBox" class="rounded-lg border -mx-2 px-2 py-2.5 my-3">
@@ -2046,7 +2046,7 @@ function actionRecap(){
   else { verb='Flag matched messages as deleted';
     disc = gmailHost()
       ? 'Matched messages would be flagged <code>\\Deleted</code>, but <b>on Gmail this does not actually delete them</b> - it only removes the label, archiving them to All Mail. To really delete them, enable <b>Gmail: move to Trash</b> (then empty the Trash afterwards).'
-      : 'Matched messages are flagged <code>\\Deleted</code> (hidden by most clients but <b>recoverable</b> until expunged). Tick <b>Expunge</b> to remove them for good.'; }
+      : 'Matched messages move to the server <b>Deleted / Trash</b> folder (<b>recoverable</b>). If the server has no such folder, they are flagged <code>\\Deleted</code> instead. Tick <b>Expunge</b> to remove them for good.'; }
   const hasFilter = mp.match_mode==='rule' ? !!mp.rule_tree : _entryCount(mp.targets_text)>0;
   rows.push(_recapRow('Action', verb));
   rows.push(_recapRow('Folders', folHtml));
@@ -2654,8 +2654,8 @@ function spamFlagProgress(p){
   const el=$('spamMsg'); if(!el) return;
   if(spamMsgTimer){ clearTimeout(spamMsgTimer); spamMsgTimer=null; }
   const steps={report:'Step 1 of 3: reporting to Spam', search:'Step 2 of 3: finding mail to delete',
-    expunge:'Step 3 of 3: deleting', delete:'Step 3 of 3: flagging deleted', gmail_trash:'Step 3 of 3: moving to Trash'};
-  const delPhase=['expunge','delete','gmail_trash'].includes(p.phase);
+    expunge:'Step 3 of 3: deleting', delete:'Step 3 of 3: flagging deleted', gmail_trash:'Step 3 of 3: moving to Trash', move:'Step 3 of 3: moving to Deleted'};
+  const delPhase=['expunge','delete','gmail_trash','move'].includes(p.phase);
   const unit=delPhase?'message':'sender';
   const total=p.total||0, idx=p.index||0;
   const pct=total?Math.min(100,Math.round(100*idx/total)):0;

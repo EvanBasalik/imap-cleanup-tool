@@ -182,6 +182,62 @@ class SpamFlagDeleteSequenceTests(unittest.TestCase):
         self.assertEqual(deletes[-1], (2, 2))
 
 
+class ExchangeLikeConn(StatefulSpamConn):
+    """Outlook.com-like fake: has a \\Trash folder named 'Deleted', a plain
+    \\Deleted flag never removes mail, and a full-address SEARCH FROM misses
+    senders whose From header has a display name."""
+
+    def __init__(self, inbox):
+        super().__init__(inbox)
+        self.moved_to: dict[bytes, str] = {}
+
+    def list(self):
+        return ("OK", [rb'(\HasNoChildren) "/" "Inbox"',
+                       rb'(\HasNoChildren \Trash) "/" "Deleted"'])
+
+    def uid(self, cmd, *args):
+        if cmd == "SEARCH" and args.count("FROM") == 2:      # split search
+            local, domain = args[2].strip('"'), args[4].strip('"')
+            hits = [u for u, s in self.inbox.items()
+                    if local in s.lower() and domain in s.lower()]
+            return ("OK", [b" ".join(sorted(hits, key=int)) or None])
+        if cmd == "SEARCH" and len(args) >= 3 and "@" in args[2]:
+            term = args[2].strip('"').lower()
+            hits = [u for u, s in self.inbox.items()
+                    if term in s.lower() and "<" not in s]
+            return ("OK", [b" ".join(sorted(hits, key=int)) or None])
+        if cmd == "FETCH":
+            return ("OK", [(b"%s (UID %s BODY[HEADER.FIELDS (FROM)] {9}" % (u, u),
+                            f"From: {self.inbox[u]}\r\n".encode())
+                           for u in args[0].split(b",") if u in self.inbox])
+        if cmd == "MOVE":
+            for u in args[0].split(b","):
+                self.moved_to[u] = args[1]
+        return super().uid(cmd, *args)
+
+    def expunge(self):
+        self.deleted.clear()           # a plain \Deleted flag removes nothing
+        return ("OK", [b""])
+
+
+class ExchangeDeleteTests(unittest.TestCase):
+    def test_delete_moves_mail_to_the_deleted_folder(self):
+        conn = ExchangeLikeConn({b"1": "a@x.com", b"2": "a@x.com", b"3": "c@z.com"})
+        n = core.process_folder(conn, "Inbox", addresses={"a@x.com"},
+                                dry_run=False, scan_mode="search")
+        self.assertEqual(n, 2)
+        self.assertEqual(conn.moved_to, {b"1": '"Deleted"', b"2": '"Deleted"'})
+        self.assertEqual(list(conn.inbox), [b"3"])
+
+    def test_split_search_finds_sender_full_search_misses(self):
+        conn = ExchangeLikeConn({
+            b"1": '"WV Living" <info@newsouthmediainc.com>',
+            b"2": '"Other" <info@other.com>',
+            b"3": '"Look-alike" <info@newsouthmediainc.com.example.net>'})
+        found = core.search_targets(conn, {"info@newsouthmediainc.com"}, set())
+        self.assertEqual(found, {b"1"})
+
+
 class CreateFolderTests(unittest.TestCase):
     def test_create_ok(self):
         conn = FakeConn()

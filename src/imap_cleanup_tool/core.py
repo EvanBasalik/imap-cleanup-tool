@@ -411,10 +411,50 @@ def search_targets(conn: imaplib.IMAP4_SSL, addresses: set[str],
             logger.warning("SEARCH FROM %r failed.", term)
             continue
         uids = data[0].split() if data and data[0] else []
+        if not uids and term in addresses:
+            uids = _search_address_split(conn, term)
         if uids:
             found.update(uids)
             logger.info("      -> %d match(es)", len(uids))
     return found
+
+
+def _search_address_split(conn: imaplib.IMAP4_SSL, address: str) -> list[bytes]:
+    """Fallback when ``SEARCH FROM "local@domain"`` finds nothing.
+
+    Outlook.com / Exchange sometimes miss a full address that is plainly in the
+    From header (for example ``"WV Living" <info@newsouthmediainc.com>``). Search
+    for the local part and the domain separately, then keep only the UIDs whose
+    From address is exactly ``address``.
+    """
+    local, sep, domain = address.rpartition("@")
+    if not (sep and local and domain and address.isascii()):
+        return []
+    status, data = conn.uid("SEARCH", None, "FROM", f'"{local}"',
+                            "FROM", f'"{domain}"')
+    if status != "OK" or not data or not data[0]:
+        return []
+    candidates = data[0].split()
+    want = address.lower()
+    kept: list[bytes] = []
+    for i in range(0, len(candidates), UID_CHUNK_SIZE):
+        chunk = candidates[i:i + UID_CHUNK_SIZE]
+        status, rows = conn.uid("FETCH", b",".join(chunk),
+                                "(UID BODY.PEEK[HEADER.FIELDS (FROM)])")
+        if status != "OK" or not rows:
+            continue
+        for part in rows:
+            if not (isinstance(part, tuple) and len(part) >= 2 and part[1]):
+                continue
+            uid = _extract_uid(part[0])
+            text = part[1].decode(errors="replace")
+            value = text.split(":", 1)[1].strip() if ":" in text else ""
+            if uid is not None and extract_sender_email(value) == want:
+                kept.append(uid)
+    if kept:
+        logger.info("      full-address SEARCH missed %d message(s) from %r; "
+                    "found them with a split search.", len(kept), address)
+    return kept
 
 
 def search_rule(conn: imaplib.IMAP4_SSL, search_argument: str) -> set[bytes]:
@@ -1557,6 +1597,16 @@ def process_folder(conn: imaplib.IMAP4_SSL, folder: str, *,
         action = "expunge"
     else:
         action = "delete"
+    if action == "delete":
+        # A bare \Deleted flag has no lasting effect on some servers (Outlook.com
+        # / Exchange keep the mail in place). Move the mail to the server's
+        # Deleted / Trash folder instead, so it leaves the folder but stays
+        # recoverable. If there is no such folder, fall back to the flag.
+        trash = special_folder(conn, "\\Trash")
+        if trash and not _same_mailbox(trash, folder) and trash.isascii():
+            action, dest_folder = "move", trash
+            logger.info("Delete = move %d message(s) to the %r folder.",
+                        len(matched), trash)
     on_done = _pending_tracker(pending, account, folder, uidvalidity, action,
                                matched, dest_folder or "")
     if progress is not None:
@@ -1598,7 +1648,9 @@ def _act_on_uids(conn: imaplib.IMAP4_SSL, folder: str, uids: list[bytes],
     else:
         processed = delete_uids(conn, uids, batch_size=batch_size,
                                 should_stop=should_stop, on_done=on_done)
-        logger.info("Flagged %d message(s) as deleted in %r.", processed, folder)
+        logger.info("Flagged %d message(s) as deleted in %r. No Deleted / Trash "
+                    "folder was found. Some servers keep flagged mail until an "
+                    "expunge.", processed, folder)
     return processed
 
 

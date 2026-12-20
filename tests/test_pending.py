@@ -21,6 +21,9 @@ class FlakyConn:
     def select(self, name, readonly=False):
         return ("OK", [str(len(self.existing)).encode()])
 
+    def list(self):
+        return ("OK", [])
+
     def response(self, code):
         return (code, [self.uidvalidity.encode()])
 

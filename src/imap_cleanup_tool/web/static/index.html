@@ -361,7 +361,7 @@ tailwind.config = { theme: { extend: {
       </div>
       <div class="mt-3">
         <label class="text-xs text-muted flex items-center mb-1">Exclude senders or domains (one per line)
-          <span class="tip"><span class="ic">i</span><span class="bub">Senders to <b>skip</b>. With <b>AI Cleanup</b> they are left out of the analysis; in <b>manual</b> mode they are excluded from <b>Count</b>, <b>Run</b>, <b>Export</b> and <b>List senders</b> (not <b>Empty folder</b>, which deletes everything). Your own mailbox address is <b>pre-filled on connect</b> - remove it to include your own mail too. One entry per line: a full address (<code>boss@work.com</code>) or a domain (<code>@charlotte.edu</code>). A domain entry skips <code>*@charlotte.edu</code> and every subdomain, such as <code>*@mail.charlotte.edu</code>. The list is <b>saved in this browser</b> and comes back when you reload the page. Use <b>Clear</b> to empty it.</span></span>
+          <span class="tip"><span class="ic">i</span><span class="bub">Senders to <b>skip</b>. With <b>AI Cleanup</b> they are left out of the analysis; in <b>manual</b> mode they are excluded from <b>Count</b>, <b>Run</b>, <b>Export</b> and <b>List senders</b> (not <b>Empty folder</b>, which deletes everything). Your own mailbox address is <b>pre-filled on connect</b> - remove it to include your own mail too. One entry per line: a full address (<code>boss@work.com</code>) or a domain (<code>@charlotte.edu</code>). A domain entry skips <code>*@charlotte.edu</code> and every subdomain, such as <code>*@mail.charlotte.edu</code>. The app saves the list <b>on this computer</b> (<code>ui_state.json</code> in the app data folder), so it comes back on reload and on any port. Use <b>Clear</b> to empty it.</span></span>
           <button id="btnClearExclude" type="button" class="ml-auto text-xs text-danger hover:underline">Clear</button>
         </label>
         <textarea id="aiExclude" rows="2" class="field console" placeholder="me@example.com&#10;@charlotte.edu"></textarea>
@@ -3152,8 +3152,18 @@ $('togglePass').onclick=()=>{ const p=$('password'); p.type=p.type==='password'?
 if($('btnOAuthSignin')) $('btnOAuthSignin').onclick=()=>oauthSignin({target:'imap', provider:(currentImapProvider().oauth_provider||'')});
 if($('btnSmtpOAuth')) $('btnSmtpOAuth').onclick=()=>oauthSignin({target:'smtp', provider:(currentSmtpProvider().oauth_provider||'')});
 document.querySelectorAll('input[name=mode]').forEach(r=> r.onchange=()=>{ const mode=document.querySelector('input[name=mode]:checked').value; try{localStorage.setItem('icw_mode',mode);}catch(_){} const rule=mode==='rule'; $('paneRule').classList.toggle('hidden',!rule); $('paneTargets').classList.toggle('hidden',rule); refreshConditional(); });
-$('targets').addEventListener('input', ()=>{ try{localStorage.setItem('icw_targets',$('targets').value);}catch(_){} updateJobSummary(); });
-function persistExclude(){ try{ if($('aiExclude')) localStorage.setItem('icw_exclude',$('aiExclude').value); }catch(_){} }
+// The exclude and target lists are also saved on the server: browser storage
+// is per origin, so a new port would otherwise open with empty lists.
+const uiStateTimers={};
+function saveUiState(key, value){
+  clearTimeout(uiStateTimers[key]);
+  uiStateTimers[key]=setTimeout(()=>{
+    fetch('/api/ui-state',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({values:{[key]:value}})}).catch(()=>{});
+  },500);
+}
+$('targets').addEventListener('input', ()=>{ try{localStorage.setItem('icw_targets',$('targets').value);}catch(_){} saveUiState('targets',$('targets').value); updateJobSummary(); });
+function persistExclude(){ if(!$('aiExclude')) return; try{ localStorage.setItem('icw_exclude',$('aiExclude').value); }catch(_){} saveUiState('exclude',$('aiExclude').value); }
 if($('aiExclude')) $('aiExclude').addEventListener('input', ()=>{ persistExclude(); updateJobSummary(); });
 if($('btnClearExclude')) $('btnClearExclude').onclick=()=>{
   if(!$('aiExclude').value.trim()) return;
@@ -4023,6 +4033,29 @@ function restoreUiState(){
   $('paneRule').classList.toggle('hidden',!rule); $('paneTargets').classList.toggle('hidden',rule);
   refreshConditional();
   const savedTab=localStorage.getItem('icw_tab'); if(savedTab && savedTab!=='cleanup') switchTab(savedTab);
+  syncUiStateWithServer(t, ex);
+}
+// Fill an empty box from the server copy. If this browser has text the server
+// does not, send it up, so the other ports get it too.
+async function syncUiStateWithServer(localTargets, localExclude){
+  let srv={}; try{ srv=await (await fetch('/api/ui-state')).json()||{}; }catch(_){ return; }
+  const pairs=[['targets','targets','icw_targets',localTargets],['exclude','aiExclude','icw_exclude',localExclude]];
+  const up={};
+  for(const [key,id,lsKey,local] of pairs){
+    const box=$(id); if(!box) continue;
+    const s=typeof srv[key]==='string'?srv[key]:null;
+    if((local==null||!local.trim()) && s && s.trim()){
+      if(key==='exclude' && box.value.trim()){
+        // The self address may already be in the box: keep it, add the rest.
+        const have=new Set(box.value.split('\n').map(l=>l.trim().toLowerCase()));
+        const add=s.split('\n').filter(l=>l.trim() && !have.has(l.trim().toLowerCase()));
+        box.value=box.value.replace(/\s+$/,'')+(add.length?'\n'+add.join('\n'):'');
+      } else box.value=s;
+      try{ localStorage.setItem(lsKey, box.value); }catch(_){}
+    } else if(local!=null && local.trim() && local!==s){ up[key]=local; }
+  }
+  if(Object.keys(up).length) fetch('/api/ui-state',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({values:up})}).catch(()=>{});
+  if(typeof updateJobSummary==='function') updateJobSummary();
 }
 
 setConnectedUI(false);

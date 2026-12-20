@@ -94,6 +94,40 @@ def _parse_exclude(text: str) -> set:
             if ln.strip() and not ln.strip().startswith("#")}
 
 
+# Form text the UI also keeps on the server. Browser storage is per origin, so
+# a new port (or a new browser) would otherwise open with empty lists.
+UI_STATE_KEYS = ("exclude", "targets")
+_UI_STATE_LOCK = threading.Lock()
+
+
+def _ui_state_file() -> Path:
+    return scheduler.config_dir() / "ui_state.json"
+
+
+def load_ui_state() -> dict[str, str]:
+    """Return the saved UI form text (only the keys in ``UI_STATE_KEYS``)."""
+    try:
+        data = json.loads(_ui_state_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {k: v for k, v in data.items() if k in UI_STATE_KEYS and isinstance(v, str)}
+
+
+def save_ui_state(values: dict[str, str]) -> dict[str, str]:
+    """Merge ``values`` (known keys only) into the saved UI state."""
+    with _UI_STATE_LOCK:
+        state = load_ui_state()
+        state.update({k: v for k, v in values.items()
+                      if k in UI_STATE_KEYS and isinstance(v, str)})
+        path = _ui_state_file()
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state, indent=1), encoding="utf-8")
+        tmp.replace(path)
+        return state
+
+
 def _ai_extra_available() -> bool:
     """True if the optional ``[ai]`` extra (litellm) is importable."""
     import importlib.util
@@ -456,6 +490,9 @@ def create_app():
     class SmtpActionIn(BaseModel):
         name: str
         secret: str = ""
+
+    class UiStateIn(BaseModel):
+        values: dict[str, str]
 
     class NotifySettingsIn(BaseModel):
         active: str | None = None
@@ -1060,6 +1097,14 @@ def create_app():
         except notifications.NotifyError as exc:
             raise HTTPException(400, str(exc)) from exc
         return {"ok": True}
+
+    @app.get("/api/ui-state")
+    def get_ui_state() -> dict[str, str]:
+        return load_ui_state()
+
+    @app.post("/api/ui-state")
+    def post_ui_state(body: UiStateIn) -> dict[str, str]:
+        return save_ui_state(body.values)
 
     @app.post("/api/notify-settings")
     def save_notify_settings(body: NotifySettingsIn) -> dict[str, Any]:

@@ -362,6 +362,18 @@ class WebApiTests(unittest.TestCase):
             "name": "x", "match_mode": "rule", "rule_tree": _RULE})
         self.assertEqual(r.status_code, 400)
 
+    def test_ui_state_round_trip_keeps_known_keys_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(scheduler, "config_dir",
+                                   return_value=Path(tmp)):
+                self.assertEqual(self.client.get("/api/ui-state").json(), {})
+                self.client.post("/api/ui-state", json={"values": {
+                    "exclude": "@charlotte.edu\nme@x.com", "bogus": "x"}})
+                self.client.post("/api/ui-state", json={"values": {
+                    "targets": "a@b.com"}})
+                self.assertEqual(self.client.get("/api/ui-state").json(), {
+                    "exclude": "@charlotte.edu\nme@x.com", "targets": "a@b.com"})
+
     def test_jobs_crud(self):
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(scheduler, "config_dir",

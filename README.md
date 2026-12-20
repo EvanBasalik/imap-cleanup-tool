@@ -405,8 +405,10 @@ example `@charlotte.edu`. This entry skips mail from `*@charlotte.edu` and from
 every subdomain, such as `*@mail.charlotte.edu`. It does not skip
 `*@notcharlotte.edu`. A bare `charlotte.edu` works the same way.
 
-The web app saves the Exclude box in your browser, so the list comes back when you
-reload the page. Click **Clear** above the box to empty the list.
+The web app saves the Exclude box (and the target list) in your browser and in
+`ui_state.json` in the app data folder. So the list comes back when you reload
+the page, and also when you open the app on a different port or in a different
+browser. Click **Clear** above the box to empty the list.
 
 Like **Move**, AI Cleanup honors the active **filter** (target list or rule) when
 one is set, or scans the **whole folder** when none is - so you can point it at a

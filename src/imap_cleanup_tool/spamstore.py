@@ -212,6 +212,20 @@ _UNSUB_FILTERS = {
 }
 
 
+def _filter_where(account: str, search: str = "",
+                  unsub: str = "all") -> tuple[str, list]:
+    """SQL WHERE clause and params for the account, search, and Unsub filter."""
+    account = (account or "").strip().lower()
+    where, params = "account=?", [account]
+    if (search or "").strip():
+        where += " AND address LIKE ?"
+        params.append(f"%{search.strip().lower()}%")
+    uf = _UNSUB_FILTERS.get((unsub or "all").lower())
+    if uf:
+        where += f" AND {uf}"
+    return where, params
+
+
 def list_addresses(account: str, *, offset: int = 0, limit: int = 25,
                    search: str = "", unsub: str = "all", sort_by: str = "score",
                    sort_dir: str = "desc") -> dict:
@@ -221,14 +235,7 @@ def list_addresses(account: str, *, offset: int = 0, limit: int = 25,
     _SORTS; ``sort_dir`` is 'asc' or 'desc'. ``unsub`` filters by unsubscribe
     capability (all / auto / email / manual / none) or ``done`` (already unsubscribed).
     """
-    account = (account or "").strip().lower()
-    where, params = "account=?", [account]
-    if (search or "").strip():
-        where += " AND address LIKE ?"
-        params.append(f"%{search.strip().lower()}%")
-    uf = _UNSUB_FILTERS.get((unsub or "all").lower())
-    if uf:
-        where += f" AND {uf}"
+    where, params = _filter_where(account, search, unsub)
     col = _SORTS.get(sort_by, _SORTS["score"])
     direction = "ASC" if str(sort_dir).lower() == "asc" else "DESC"
     order = f"{col} {direction}"
@@ -268,13 +275,14 @@ def delete_addresses(account: str, addresses: list) -> int:
         conn.close()
 
 
-def all_addresses(account: str) -> list:
-    """Every spam address for an account (used by 'select all' bulk ops)."""
-    account = (account or "").strip().lower()
+def all_addresses(account: str, *, search: str = "", unsub: str = "all") -> list:
+    """Every spam address for an account that matches the search and Unsub
+    filter, as the list shows them (used by 'select all' bulk ops)."""
+    where, params = _filter_where(account, search, unsub)
     conn = _connect()
     try:
-        rows = conn.execute("SELECT address FROM spam WHERE account=?"
-                            " ORDER BY score DESC", (account,)).fetchall()
+        rows = conn.execute(f"SELECT address FROM spam WHERE {where}"
+                            " ORDER BY score DESC", params).fetchall()
     finally:
         conn.close()
     return [r["address"] for r in rows]

@@ -98,6 +98,36 @@ class WebApiTests(unittest.TestCase):
         self.assertIsNone(move.call_args.kwargs["per_sender"])
         delete.assert_not_called()
 
+    def test_spam_flag_progress_shows_current_sender(self):
+        from imap_cleanup_tool import webapp
+
+        sess = webapp.Session("sid-spam-prog", mock.Mock(), "imap.x.com", 993,
+                              "u@x.com")
+        seen: dict = {}
+
+        def fake_flag(*args, **kwargs):
+            kwargs["progress"]({"phase": "report", "index": 1, "total": 1,
+                                "sender": "spam@x.com", "moved": 0, "with_mail": 0})
+            seen.update(self.client.get(
+                "/api/spam-flag-progress/" + sess.sid).json())
+            return 1, {"spam@x.com"}
+
+        with mock.patch.dict(webapp._SESSIONS, {sess.sid: sess}):
+            with mock.patch.object(webapp.core, "special_folder", return_value="Junk"):
+                with mock.patch.object(webapp.core, "flag_senders_as_spam",
+                                       side_effect=fake_flag):
+                    r = self.client.post("/api/spam-flag", json={
+                        "sid": sess.sid, "addresses": ["spam@x.com"],
+                        "mode": "move"})
+                    done = self.client.get("/api/spam-flag-progress/" + sess.sid).json()
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(seen["active"])
+        self.assertEqual((seen["phase"], seen["sender"], seen["index"], seen["total"]),
+                         ("report", "spam@x.com", 1, 1))
+        self.assertIn("elapsed", seen)
+        self.assertFalse(done["active"])
+        self.assertEqual(done["moved"], 1)
+
     def test_browser_unsubscribe_starts_and_records_submission(self):
         from imap_cleanup_tool import webapp, unsubscribe_browser
 

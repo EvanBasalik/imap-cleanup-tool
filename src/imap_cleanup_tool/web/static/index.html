@@ -924,7 +924,9 @@ tailwind.config = { theme: { extend: {
       The app marks a sender as unsubscribed only when the page shows a confirmation.</p>
     <div class="flex items-center gap-2 flex-wrap mb-1">
       <label class="flex items-center gap-1.5 text-xs text-muted"><input id="spamSelectAll" type="checkbox"> Select all (this page)</label>
-      <button id="spamSelectAllAcct" type="button" class="text-xs text-brand-light hover:underline">select all <span id="spamTotalCount"></span></button>
+      <button id="spamSelectAllAcct" type="button" class="text-xs text-brand-light hover:underline" title="Select every sender that matches the current search and Unsub filter, on all pages">select all <span id="spamTotalCount"></span></button>
+      <span id="spamSelInfo" class="hidden text-xs text-muted">· <b id="spamSelCount" class="text-cream">0</b> selected
+        <button id="spamClearSel" type="button" class="ml-1 text-xs text-brand-light hover:underline">Clear selection</button></span>
     </div>
     <div class="overflow-x-auto">
       <table class="w-full min-w-[680px] text-sm border-collapse">
@@ -2642,6 +2644,36 @@ if($('btnSendTest')) $('btnSendTest').onclick=async()=>{
 /* ---------- Spam addresses tab ---------- */
 const spamState={offset:0, limit:25, total:0, search:'', unsub:'all', sel:new Set(), sortBy:'score', sortDir:'desc'};
 let spamMsgTimer=null;
+function fmtDuration(s){
+  s=Math.max(0,Math.round(s)); const m=Math.floor(s/60), sec=s%60;
+  return m?(m+' min '+sec+' s'):(sec+' s');
+}
+// Live status for "Flag senders as spam": the phase, the sender being acted
+// on, i of n, a progress bar, the counts so far, and the time.
+function spamFlagProgress(p){
+  const el=$('spamMsg'); if(!el) return;
+  if(spamMsgTimer){ clearTimeout(spamMsgTimer); spamMsgTimer=null; }
+  const steps={report:'Step 1 of 3: reporting to Spam', search:'Step 2 of 3: finding mail to delete',
+    expunge:'Step 3 of 3: deleting', delete:'Step 3 of 3: flagging deleted', gmail_trash:'Step 3 of 3: moving to Trash'};
+  const delPhase=['expunge','delete','gmail_trash'].includes(p.phase);
+  const unit=delPhase?'message':'sender';
+  const total=p.total||0, idx=p.index||0;
+  const pct=total?Math.min(100,Math.round(100*idx/total)):0;
+  let eta='';
+  if(idx>0 && total>idx && p.phase_started) eta=' · about '+fmtDuration((p.elapsed-p.phase_started)*(total-idx)/idx)+' left in this step';
+  const folder=(p.folders&&p.folders.length>1)?(' (folder '+p.folder_index+' of '+p.folders.length+')'):'';
+  const label=(steps[p.phase]||p.phase)+' in '+(p.folder||'')+folder;
+  const current=delPhase?(idx+' of '+total+' '+unit+'(s)'):(unit+' '+idx+' of '+total+': ');
+  el.className='rounded-lg border px-3 py-2 text-xs mb-3 border-line text-muted bg-panel2';
+  el.innerHTML='<div class="flex flex-col gap-1.5">'+
+    '<div class="text-cream font-medium">'+escapeHtml(label)+'</div>'+
+    '<div>'+escapeHtml(current)+(delPhase?'':'<span class="font-mono text-cream">'+escapeHtml(p.sender||'')+'</span>')+'</div>'+
+    '<div class="h-2 w-full rounded bg-line overflow-hidden"><div class="h-2 bg-brand transition-all" style="width:'+pct+'%"></div></div>'+
+    '<div>'+escapeHtml(pct+'% · moved to Spam: '+(p.moved||0)+' · deleted: '+(p.deleted||0)+
+      ' · senders with mail: '+(p.with_mail||0)+' of '+(p.selected||0)+' · elapsed '+fmtDuration(p.elapsed||0)+eta)+'</div>'+
+    '</div>';
+  el.classList.remove('hidden');
+}
 function spamMsg(t,cls){
   const el=$('spamMsg'); if(!el) return;
   if(spamMsgTimer){ clearTimeout(spamMsgTimer); spamMsgTimer=null; }
@@ -2743,6 +2775,7 @@ document.querySelectorAll('#tab-spam .spam-sort').forEach(s=> s.onclick=()=>{
 });
 function updateSpamSel(){
   const n=spamState.sel.size; $('spamFlag').disabled=!n; $('spamRemove').disabled=!n;
+  if($('spamSelInfo')){ $('spamSelInfo').classList.toggle('hidden',!n); $('spamSelCount').textContent=n; }
   if($('spamUnsub')) $('spamUnsub').disabled=!n;
   if($('spamAddDomains')){
     const domains=spamSelDomains();
@@ -2779,7 +2812,8 @@ if($('spamAddDomains')) $('spamAddDomains').onclick=()=>{
   spamMsg('Added '+fresh.length+' domain(s) to the target list. Review the list on the Cleanup tab.','text-ok');
 };
 if($('spamSelectAll')) $('spamSelectAll').onchange=(e)=>{ document.querySelectorAll('#spamBody input[type=checkbox]').forEach(cb=>{ cb.checked=e.target.checked; const a=cb.dataset.addr; if(e.target.checked) spamState.sel.add(a); else spamState.sel.delete(a); }); updateSpamSel(); };
-if($('spamSelectAllAcct')) $('spamSelectAllAcct').onclick=async()=>{ try{ const r=await api('/api/spam-select-all',{sid:SID,addresses:[]}); (r.addresses||[]).forEach(a=>spamState.sel.add(a)); spamMsg('Selected all '+spamState.sel.size+' address(es) across pages.','text-muted'); loadSpam(); }catch(e){ spamMsg('Error: '+e.message,'text-danger'); } };
+if($('spamSelectAllAcct')) $('spamSelectAllAcct').onclick=async()=>{ try{ const r=await api('/api/spam-select-all',{sid:SID,addresses:[],q:spamState.search||'',unsub:spamState.unsub||'all'}); (r.addresses||[]).forEach(a=>spamState.sel.add(a)); spamMsg('Selected '+(r.addresses||[]).length+' address(es) that match the current filter, on all pages. Total selected: '+spamState.sel.size+'.','text-muted'); loadSpam(); updateSpamSel(); }catch(e){ spamMsg('Error: '+e.message,'text-danger'); } };
+if($('spamClearSel')) $('spamClearSel').onclick=()=>{ spamState.sel.clear(); document.querySelectorAll('#spamBody input[type=checkbox]').forEach(cb=>{ cb.checked=false; }); if($('spamSelectAll')) $('spamSelectAll').checked=false; updateSpamSel(); spamMsg(''); };
 if($('spamPrev')) $('spamPrev').onclick=()=>{ spamState.offset=Math.max(0, spamState.offset-spamState.limit); loadSpam(); };
 if($('spamNext')) $('spamNext').onclick=()=>{ spamState.offset+=spamState.limit; loadSpam(); };
 if($('spamPageSize')) $('spamPageSize').onchange=()=>{ spamState.offset=0; loadSpam(); };
@@ -3095,7 +3129,18 @@ if($('spamFlag')) $('spamFlag').onclick=async()=>{
     ]});
   if(!choice) return;
   spamMsg(choice==='delete'?'Flagging + deleting in '+folders.join(', ')+'…':'Moving to Spam from '+folders.join(', ')+'…','text-muted');
-  try{ const r=await api('/api/spam-flag',{sid:SID,addresses:addrs,mode:choice,folders});
+  let polling=true;
+  (async()=>{
+    while(polling){
+      await new Promise(resolve=>setTimeout(resolve,1000));
+      if(!polling) break;
+      try{
+        const p=await (await fetch('/api/spam-flag-progress/'+encodeURIComponent(SID))).json();
+        if(polling && p.active && p.phase!=='start') spamFlagProgress(p);
+      }catch(_){ /* the next poll tries again */ }
+    }
+  })();
+  try{ const r=await api('/api/spam-flag',{sid:SID,addresses:addrs,mode:choice,folders}).finally(()=>{polling=false;});
     let msg='✓ Flagged '+r.flagged+' sender(s) across '+(r.folders||folders).length+' folder(s): moved '+r.moved+' message(s) to "'+r.folder+'"';
     if(choice==='delete') msg+=', deleted '+r.deleted+' more';
     msg+='.';

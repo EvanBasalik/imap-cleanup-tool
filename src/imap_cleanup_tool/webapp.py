@@ -33,6 +33,7 @@ import zipfile
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from . import (__version__, ai, core, llm, notifications, oauth, profiles,
@@ -187,6 +188,8 @@ _SESSIONS: dict[str, "Session"] = {}
 _RUN_BY_THREAD: dict[int, "RunState"] = {}
 # Progress of the bulk unsubscribe for each session, for the UI status line.
 _UNSUB_PROGRESS: dict[str, dict] = {}
+# Progress of "Flag senders as spam" for each session, for the UI status line.
+_FLAG_PROGRESS: dict[str, dict] = {}
 
 # In-flight OAuth device-code sign-ins, keyed by flow id. Each record holds the
 # device code, a background poll thread's status, and (when done) the token. The
@@ -466,6 +469,8 @@ def create_app():
         mode: str = "move"        # spam-flag: "delete" (move 1 + delete rest) | "move"
         folders: list[str] = Field(default_factory=list)   # spam-flag scope
         skip_done: bool = False   # spam-unsubscribe: skip already-unsubscribed ones
+        q: str = ""               # spam-select-all: the list's search text
+        unsub: str = "all"        # spam-select-all: the list's Unsub filter
 
     class SpamAddIn(BaseModel):
         sid: str
@@ -1932,6 +1937,15 @@ def create_app():
             progress["elapsed"] = int(time.time() - progress.pop("started"))
         return progress
 
+    @app.get("/api/spam-flag-progress/{sid}")
+    def spam_flag_progress(sid: str) -> dict[str, Any]:
+        """Progress of the current "Flag senders as spam", for the UI status line."""
+        _session(sid)
+        progress = dict(_FLAG_PROGRESS.get(sid) or {"active": False})
+        if "started" in progress:
+            progress["elapsed"] = int(time.time() - progress.pop("started"))
+        return progress
+
     @app.post("/api/spam-unsub-precheck")
     def spam_unsub_precheck(body: SpamActionIn) -> dict[str, Any]:
         """How many of the selected senders are already unsubscribed.
@@ -1945,9 +1959,11 @@ def create_app():
 
     @app.post("/api/spam-select-all")
     def spam_select_all(body: SpamActionIn) -> dict[str, Any]:
-        """All spam addresses for the account (used by 'select all' bulk ops)."""
+        """The spam addresses that match the list's search and Unsub filter
+        (used by 'select all' bulk ops)."""
         sess = _session(body.sid)
-        return {"addresses": spamstore.all_addresses(sess.user)}
+        return {"addresses": spamstore.all_addresses(
+            sess.user, search=body.q, unsub=body.unsub)}
 
     @app.post("/api/spam-flag")
     def spam_flag(body: SpamActionIn) -> dict[str, Any]:
@@ -1970,6 +1986,27 @@ def create_app():
         folders = body.folders or ["INBOX"]
         moved = deleted = 0
         hit: set[str] = set()
+        progress: dict[str, Any] = {
+            "active": True, "mode": body.mode, "selected": len(addrs),
+            "folders": folders, "folder": "", "folder_index": 0,
+            "phase": "start", "index": 0, "total": 0, "sender": "",
+            "moved": 0, "deleted": 0, "with_mail": 0, "started": time.time()}
+        _FLAG_PROGRESS[sess.sid] = progress
+
+        def report(update: dict) -> None:
+            if update.get("phase") != progress.get("phase"):
+                progress["phase_started"] = int(time.time() - progress["started"])
+            progress.update(update)
+            # The core gives counts for the current folder only.
+            if update.get("phase") == "report":
+                progress["moved"] = moved + update.get("moved", 0)
+                progress["with_mail"] = len(hit) + update.get("with_mail", 0)
+            elif update.get("phase") in ("expunge", "gmail_trash", "delete"):
+                progress["deleted"] = deleted + update.get("index", 0)
+
+        # Send the core log lines of this request to the session log too.
+        tid = threading.get_ident()
+        _RUN_BY_THREAD[tid] = SimpleNamespace(session=sess)  # type: ignore[assignment]
         with sess.lock:
             try:
                 junk = core.special_folder(sess.conn, "\\Junk")
@@ -1980,23 +2017,30 @@ def create_app():
                     raise HTTPException(
                         400, "The Junk/Spam folder is in the selected folders - "
                              "deselect it in the Cleanup tab first.")
-                for folder in folders:
+                for num, folder in enumerate(folders, start=1):
+                    progress.update(folder=folder, folder_index=num)
                     m, h = core.flag_senders_as_spam(
                         sess.conn, folder, addrs, junk,
                         per_sender=1 if delete else None,
-                        batch_size=core.UID_CHUNK_SIZE)
+                        batch_size=core.UID_CHUNK_SIZE, progress=report)
                     moved += m
                     hit |= h
+                    progress.update(moved=moved, with_mail=len(hit))
                     if delete:
                         deleted += core.process_folder(
                             sess.conn, folder, addresses=addrs, dry_run=False,
                             expunge=not gmail, gmail_trash=gmail,
                             batch_size=core.UID_CHUNK_SIZE, scan_mode="search",
-                            account=sess.user, pending=_pending_store())
+                            account=sess.user, pending=_pending_store(),
+                            progress=report)
+                        progress["deleted"] = deleted
             except (OSError, core.imaplib.IMAP4.error) as exc:
                 detail = f"Flag-as-spam failed: {exc}{_network_error_hint(exc)}"
                 sess.add_log(f"[NETWORK ERROR] {detail}")
                 raise HTTPException(502, detail) from exc
+            finally:
+                progress["active"] = False
+                _RUN_BY_THREAD.pop(tid, None)
         no_mail = len(addrs) - len(hit)
         core.logger.info("Flagged %d sender(s) as spam (mode=%s) in %s: %d moved "
                          "to %r, %d deleted; %d had no mail.", len(addrs),

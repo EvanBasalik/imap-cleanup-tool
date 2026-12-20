@@ -1266,6 +1266,9 @@ reason + confidence) when a model was used.
   any **column header to sort** the whole list (score, msgs, unread, msgs/week,
   signals, verdict); pagination is kept.
 - **Select** rows (or *select all* across pages) for **bulk** actions.
+  *Select all (N)* takes only the senders that match the current search and
+  **Unsub** filter, so N is the count that the list shows. The "N selected"
+  label shows the selection size, and **Clear selection** empties it.
 - **Remove from list** - drops them from this list only (does not touch the
   mailbox).
 - Select senders on the Spam page.
@@ -1281,6 +1284,10 @@ reason + confidence) when a model was used.
   with localized names) is the standard "report spam" training signal. It reports
   any addresses that had no mail (e.g. already deleted). You can also flag senders
   **during cleanup** (the *Flag senders as spam* option above).
+  While the job runs, the status box shows live progress: the step (report,
+  find mail, delete), the folder, the sender being acted on, "i of n", a
+  progress bar, the moved and deleted counts, the elapsed time, and an estimate
+  of the time left in the step.
   If the mailbox server closes the connection, click **Connect** again.
 - **Add a sender manually** - type an address (with an optional 0-10 score) and
   **Add** to put it on this account's list yourself, alongside the AI-flagged ones.

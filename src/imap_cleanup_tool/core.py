@@ -31,6 +31,7 @@ CACHE_FLUSH_ROWS = 500  # Save fetched headers to the local cache every N rows.
 logger = logging.getLogger("imap_cleanup_tool")
 
 StopCheck = Callable[[], bool]
+ProgressFn = Callable[[dict], None]
 
 
 class StopRequested(Exception):
@@ -386,8 +387,11 @@ def list_senders(conn: imaplib.IMAP4_SSL, folder: str,
 # --------------------------------------------------------------------------- #
 def search_targets(conn: imaplib.IMAP4_SSL, addresses: set[str],
                    domains: set[str], exact_domains: set[str] | None = None,
-                   should_stop: StopCheck | None = None) -> set[bytes]:
+                   should_stop: StopCheck | None = None,
+                   progress: ProgressFn | None = None) -> set[bytes]:
     """Find UIDs by sender using one IMAP 'SEARCH FROM' per target term.
+
+    ``progress`` (optional) gets a dict before each term, for a live status line.
 
     Note: server-side SEARCH FROM is a substring match, so the exact-domain
     (``*@``) distinction is not enforced here - it only applies to ``full`` mode.
@@ -399,6 +403,9 @@ def search_targets(conn: imaplib.IMAP4_SSL, addresses: set[str],
     for num, term in enumerate(terms, start=1):
         _check_stop(should_stop)
         logger.info("  [%d/%d] SEARCH FROM %r ...", num, total, term)
+        if progress is not None:
+            progress({"phase": "search", "index": num, "total": total,
+                      "sender": term, "found": len(found)})
         status, data = _search_from(conn, term)
         if status != "OK":
             logger.warning("SEARCH FROM %r failed.", term)
@@ -753,7 +760,8 @@ def flag_senders_as_spam(conn: imaplib.IMAP4_SSL, folder: str,
                          per_sender: int | None = 1, *,
                          dry_run: bool = False,
                          batch_size: int = UID_CHUNK_SIZE,
-                         should_stop: StopCheck | None = None) -> tuple[int, set]:
+                         should_stop: StopCheck | None = None,
+                         progress: ProgressFn | None = None) -> tuple[int, set]:
     """Move message(s) from each sender into ``junk`` (the "report spam" signal).
 
     ``per_sender`` caps how many of each sender's (newest) messages to move;
@@ -761,7 +769,8 @@ def flag_senders_as_spam(conn: imaplib.IMAP4_SSL, folder: str,
     provider to route that sender's future mail to spam. Returns
     ``(messages_moved, addresses_with_mail)`` - senders with no mail in this
     folder are skipped (the caller can report them; over several folders the
-    address sets can be unioned).
+    address sets can be unioned). ``progress`` (optional) gets a dict before
+    each sender, for a live status line.
     """
     status, _ = conn.select(_quote_mailbox(folder), readonly=dry_run)
     if status != "OK":
@@ -769,8 +778,12 @@ def flag_senders_as_spam(conn: imaplib.IMAP4_SSL, folder: str,
         return 0, set()
     moved = 0
     hit: set[str] = set()
-    for addr in sorted(a for a in addresses if a):
+    ordered = sorted(a for a in addresses if a)
+    for num, addr in enumerate(ordered, start=1):
         _check_stop(should_stop)
+        if progress is not None:
+            progress({"phase": "report", "index": num, "total": len(ordered),
+                      "sender": addr, "moved": moved, "with_mail": len(hit)})
         status, data = _search_from(conn, addr)
         uids = data[0].split() if status == "OK" and data and data[0] else []
         if not uids:
@@ -1454,12 +1467,15 @@ def process_folder(conn: imaplib.IMAP4_SSL, folder: str, *,
                    should_stop: StopCheck | None = None,
                    cache=None, account: str = "",
                    exclude: set[str] | None = None,
-                   pending=None) -> int:
+                   pending=None,
+                   progress: ProgressFn | None = None) -> int:
     """Scan one folder and act on matching messages. Returns count acted on.
 
     With ``pending`` (a pending.PendingStore) a real run saves the matched UIDs
     before it acts and removes each batch the server accepts. If the connection
     drops, :func:`resume_pending` can finish the rest without matching again.
+    ``progress`` (optional) gets a dict for each sender search and each batch
+    the server accepts, for a live status line.
 
     The action is delete (default), Gmail-trash (``gmail_trash``), or **move**
     to ``dest_folder`` (``move``). Two matching sources, mutually exclusive:
@@ -1493,7 +1509,7 @@ def process_folder(conn: imaplib.IMAP4_SSL, folder: str, *,
     elif scan_mode == "search":
         matched = sorted(search_targets(conn, addresses or set(),
                                         domains or set(), exact_domains or set(),
-                                        should_stop),
+                                        should_stop, progress),
                          key=int)
     else:
         status, data = conn.uid("SEARCH", None, "ALL")
@@ -1543,6 +1559,8 @@ def process_folder(conn: imaplib.IMAP4_SSL, folder: str, *,
         action = "delete"
     on_done = _pending_tracker(pending, account, folder, uidvalidity, action,
                                matched, dest_folder or "")
+    if progress is not None:
+        on_done = _progress_tracker(on_done, progress, action, len(matched))
     try:
         processed = _act_on_uids(conn, folder, matched, action,
                                  dest_folder or "", batch_size, should_stop,
@@ -1582,6 +1600,19 @@ def _act_on_uids(conn: imaplib.IMAP4_SSL, folder: str, uids: list[bytes],
                                 should_stop=should_stop, on_done=on_done)
         logger.info("Flagged %d message(s) as deleted in %r.", processed, folder)
     return processed
+
+
+def _progress_tracker(on_done, progress: ProgressFn, action: str, total: int):
+    """Wrap ``on_done`` so each accepted batch also reports progress."""
+    count = [0]
+    progress({"phase": action, "index": 0, "total": total})
+
+    def done(chunk: list[bytes]) -> None:
+        if on_done is not None:
+            on_done(chunk)
+        count[0] += len(chunk)
+        progress({"phase": action, "index": count[0], "total": total})
+    return done
 
 
 def _pending_tracker(pending, account: str, folder: str, uidvalidity: str,

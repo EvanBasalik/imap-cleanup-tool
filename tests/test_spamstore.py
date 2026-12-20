@@ -122,6 +122,10 @@ class SpamStoreTests(unittest.TestCase):
                     [_sender("x@a.com", 9), _sender("y@a.com", 8)]), "report")
                 self.assertEqual(set(ss.all_addresses("a@x.com")),
                                  {"x@a.com", "y@a.com"})
+                # select all obeys the list's search text
+                self.assertEqual(ss.all_addresses("a@x.com", search="x@"),
+                                 ["x@a.com"])
+                self.assertEqual(ss.all_addresses("a@x.com", unsub="done"), [])
                 self.assertEqual(ss.delete_addresses("a@x.com", ["x@a.com"]), 1)
                 self.assertEqual(ss.all_addresses("a@x.com"), ["y@a.com"])
 

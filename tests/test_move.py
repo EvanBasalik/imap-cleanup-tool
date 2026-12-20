@@ -162,6 +162,25 @@ class SpamFlagDeleteSequenceTests(unittest.TestCase):
         self.assertEqual(deleted, 2)                   # the other two a@x msgs
         self.assertEqual(conn.inbox, {})               # inbox cleared
 
+    def test_progress_reports_each_sender_and_delete_batch(self):
+        conn = StatefulSpamConn({
+            b"1": "a@x.com", b"2": "a@x.com", b"3": "a@x.com", b"4": "b@y.com"})
+        addrs = {"a@x.com", "b@y.com"}
+        events: list[dict] = []
+        core.flag_senders_as_spam(conn, "INBOX", addrs, "Junk", per_sender=1,
+                                  progress=events.append)
+        core.process_folder(conn, "INBOX", addresses=addrs, dry_run=False,
+                            expunge=True, scan_mode="search",
+                            progress=events.append)
+        reports = [(e["index"], e["total"], e["sender"])
+                   for e in events if e["phase"] == "report"]
+        self.assertEqual(reports, [(1, 2, "a@x.com"), (2, 2, "b@y.com")])
+        searches = [e["sender"] for e in events if e["phase"] == "search"]
+        self.assertEqual(sorted(searches), ["a@x.com", "b@y.com"])
+        deletes = [(e["index"], e["total"]) for e in events if e["phase"] == "expunge"]
+        self.assertEqual(deletes[0], (0, 2))
+        self.assertEqual(deletes[-1], (2, 2))
+
 
 class CreateFolderTests(unittest.TestCase):
     def test_create_ok(self):

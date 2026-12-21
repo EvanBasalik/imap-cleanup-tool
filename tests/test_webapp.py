@@ -69,7 +69,7 @@ class WebApiTests(unittest.TestCase):
 
         old = webapp.time.monotonic() - webapp.SESSION_IDLE_LIMIT - 5
         prof = webapp.Session("sid-dorm", mock.Mock(), "h", 993, "u@x.com")
-        prof.reconnect = ("Main", "")
+        prof.reconnect = mock.Mock()
         plain = webapp.Session("sid-plain", mock.Mock(), "h", 993, "u@x.com")
         busy = webapp.Session("sid-busy", mock.Mock(), "h", 993, "u@x.com")
         for s in (prof, plain, busy):
@@ -89,7 +89,7 @@ class WebApiTests(unittest.TestCase):
         from imap_cleanup_tool import webapp
 
         sess = webapp.Session("sid-wake", mock.Mock(), "h", 993, "u@x.com")
-        sess.reconnect = ("Main", "pw")
+        sess.reconnect = webapp.profile_reconnect("Main", "pw")
         sess.dormant = True
         fresh = mock.Mock()
         fresh.list.return_value = ("OK", [])
@@ -112,9 +112,44 @@ class WebApiTests(unittest.TestCase):
                                return_value=(fresh, {})):
             webapp.ensure_conn(sess)               # no saved login: untouched
             self.assertIs(sess.conn, dead)
-            sess.reconnect = ("Main", "")
+            sess.reconnect = webapp.profile_reconnect("Main")
             webapp.ensure_conn(sess)
         self.assertIs(sess.conn, fresh)
+
+    def test_with_reconnect_retries_once_after_drop(self):
+        from imap_cleanup_tool import webapp
+
+        sess = webapp.Session("sid-retry", mock.Mock(), "h", 993, "u@x.com")
+        fresh = mock.Mock()
+        sess.reconnect = mock.Mock(return_value=fresh)
+        seen = []
+
+        def step():
+            seen.append(sess.conn)
+            if len(seen) == 1:
+                raise webapp.core.imaplib.IMAP4.abort(
+                    "command: EXAMINE => Connection closed.")
+            return 7
+
+        self.assertEqual(webapp.with_reconnect(sess, step), 7)
+        self.assertIs(seen[1], fresh)
+        sess.reconnect = None                      # no login: error goes up
+        with self.assertRaises(OSError):
+            webapp.with_reconnect(sess, mock.Mock(side_effect=OSError("x")))
+
+    def test_password_connect_can_reconnect(self):
+        from imap_cleanup_tool import webapp
+
+        with mock.patch.object(webapp.core, "connect",
+                               return_value=mock.Mock()) as login:
+            with mock.patch.object(webapp, "_folder_dicts", return_value=[]):
+                r = self.client.post("/api/connect", json={
+                    "host": "h", "port": 993, "user": "u@x.com",
+                    "password": "pw"})
+            sess = webapp._SESSIONS.pop(r.json()["sid"])
+            sess.reconnect()
+        self.assertEqual(login.call_count, 2)
+        self.assertEqual(login.call_args[0][:4], ("h", 993, "u@x.com", "pw"))
 
     def test_spam_flag_handles_disconnected_mailbox(self):
         from imap_cleanup_tool import webapp

@@ -274,9 +274,9 @@ class Session:
         self.last_seen = time.monotonic()
         self.last_used = time.monotonic()   # last API call (heartbeat excluded)
         self.export: tuple[str, bytes] | None = None   # last (filename, mbox bytes)
-        # (profile name, passphrase) kept in memory only, to reconnect when the
-        # server drops the connection. None for a password typed in the form.
-        self.reconnect: tuple[str, str] | None = None
+        # A function that logs in again and returns a new conn, used when the
+        # server drops the connection. Credentials stay in server memory only.
+        self.reconnect = None
         self.dormant = False             # conn closed by the reaper; reopen on use
 
     def touch(self) -> None:
@@ -346,8 +346,8 @@ def _network_error_hint(exc: Exception) -> str:
                               "connection reset", "broken pipe", "aborted",
                               "connection closed", "eof occurred", "bye")):
         return ("  The connection to your mailbox was closed (it may have timed "
-                "out while idle). Run the job again: a connection from a saved "
-                "profile reconnects automatically. Otherwise click Connect first.")
+                "out while idle). Run the job again: the app reconnects "
+                "automatically.")
     return ""
 
 
@@ -383,6 +383,37 @@ def _conn_alive(conn) -> bool:
         return False
 
 
+def profile_reconnect(name: str, secret: str = ""):
+    """A ``Session.reconnect`` function that logs in with a saved profile."""
+    return lambda: open_profile_conn(name, secret)[0]
+
+
+def password_reconnect(host: str, port: int, user: str, password: str,
+                       timeout: float):
+    """A ``Session.reconnect`` function for a password typed in the form."""
+    return lambda: core.connect(host, port, user, password, timeout)
+
+
+def is_conn_error(exc: BaseException) -> bool:
+    """True for a dropped connection (not for a server NO/BAD answer)."""
+    return isinstance(exc, (OSError, core.imaplib.IMAP4.abort))
+
+
+def with_reconnect(sess: "Session", step):
+    """Run ``step()``. If the connection drops, log in again and run it one
+    more time. Use only for a step that is safe to repeat."""
+    try:
+        return step()
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        if not (sess.reconnect and is_conn_error(exc)):
+            raise
+        core.logger.warning("Mailbox connection dropped (%s) - reconnecting "
+                            "and trying again.", exc)
+        sess.dormant = True        # force a new login
+        ensure_conn(sess)
+        return step()
+
+
 def ensure_conn(sess: "Session", check: bool = True) -> None:
     """Make sure ``sess.conn`` is usable; log in again from the profile if not.
 
@@ -395,10 +426,9 @@ def ensure_conn(sess: "Session", check: bool = True) -> None:
         if sess.dormant:
             raise OSError("The mailbox connection is closed. Click Connect.")
         return   # no saved login: let the caller report the real error
-    name, secret = sess.reconnect
     old = sess.conn
     try:
-        conn, _ = open_profile_conn(name, secret)
+        conn = sess.reconnect()
     except (profiles.ProfileError, oauth.OAuthError) as exc:
         raise OSError(f"Automatic reconnect failed: {exc}") from exc
     if old is not None and not sess.dormant:
@@ -814,6 +844,8 @@ def create_app():
             raise HTTPException(502, f"Connection/login failed: {exc}") from exc
         sess = _start_session(conn, body.host, body.port, body.user,
                               profile=body.profile, local_cache=body.local_cache)
+        sess.reconnect = password_reconnect(body.host, body.port, body.user,
+                                            body.password, body.timeout)
         return {"sid": sess.sid, "host": sess.host, "user": sess.user,
                 "folders": sess.folders, "profile": sess.profile}
 
@@ -909,6 +941,7 @@ def create_app():
             _OAUTH_FLOWS.pop(body.flow_id, None)
         sess = _start_session(conn, body.host, body.port, body.user,
                               profile=body.name, local_cache=body.local_cache)
+        sess.reconnect = profile_reconnect(body.name, body.secret)
         return {"sid": sess.sid, "host": sess.host, "user": sess.user,
                 "folders": sess.folders, "profile": sess.profile}
 
@@ -1086,7 +1119,7 @@ def create_app():
         local_cache = body.local_cache or prof.get("local_cache", False)
         sess = _start_session(conn, host, port, user, profile=body.name,
                               local_cache=local_cache)
-        sess.reconnect = (body.name, body.secret)
+        sess.reconnect = profile_reconnect(body.name, body.secret)
         return {"sid": sess.sid, "host": sess.host, "user": sess.user,
                 "folders": sess.folders, "profile": sess.profile}
 
@@ -1686,26 +1719,32 @@ def create_app():
                 return
             core.logger.info("AI confirmed %d sender(s) to delete.", len(confirmed))
             ensure_conn(sess)   # the LLM step can outlast the server idle timeout
-            junk = core.special_folder(sess.conn, "\\Junk") if body.flag_spam \
-                else None
-            if body.flag_spam and not junk:
-                core.logger.warning("Flag-as-spam requested but no Junk/Spam "
-                                    "folder found - skipping that step.")
-            total = 0
-            for folder in folders:
-                if junk:
-                    m, _h = core.flag_senders_as_spam(
-                        sess.conn, folder, confirmed, junk, per_sender=1,
-                        dry_run=body.dry_run, batch_size=body.batch_size,
-                        should_stop=rs.stop.is_set)
-                    core.logger.info("Reported senders as spam in %r: %d "
-                                     "message(s) moved to %r.", folder, m, junk)
-                total += core.process_folder(
-                    sess.conn, folder, addresses=confirmed, dry_run=body.dry_run,
-                    expunge=body.expunge, gmail_trash=gmail,
-                    batch_size=body.batch_size, scan_mode="search",
-                    should_stop=rs.stop.is_set, account=sess.user,
-                    pending=None if body.dry_run else _pending_store())
+
+            def act() -> int:
+                junk = core.special_folder(sess.conn, "\\Junk") if body.flag_spam \
+                    else None
+                if body.flag_spam and not junk:
+                    core.logger.warning("Flag-as-spam requested but no Junk/Spam "
+                                        "folder found - skipping that step.")
+                total = 0
+                for folder in folders:
+                    if junk:
+                        m, _h = core.flag_senders_as_spam(
+                            sess.conn, folder, confirmed, junk, per_sender=1,
+                            dry_run=body.dry_run, batch_size=body.batch_size,
+                            should_stop=rs.stop.is_set)
+                        core.logger.info("Reported senders as spam in %r: %d "
+                                         "message(s) moved to %r.", folder, m, junk)
+                    total += core.process_folder(
+                        sess.conn, folder, addresses=confirmed, dry_run=body.dry_run,
+                        expunge=body.expunge, gmail_trash=gmail,
+                        batch_size=body.batch_size, scan_mode="search",
+                        should_stop=rs.stop.is_set, account=sess.user,
+                        pending=None if body.dry_run else _pending_store())
+                return total
+
+            # Searching again and deleting again is safe, so retry one time.
+            total = with_reconnect(sess, act)
             verb = "would be deleted" if body.dry_run else "deleted"
             core.logger.info("=> AI Cleanup: %d message(s) %s.", total, verb)
             _notify_run(sess.user, folders, total, dry_run=body.dry_run,

@@ -890,8 +890,8 @@ short-lived access tokens **silently**, so reconnecting, and **scheduled jobs**,
 run unattended. Both **IMAP** (reading/cleanup) and **SMTP** (notification emails)
 use it.
 
-**Automatic reconnect.** When you connect with a saved profile, the session
-stays open in the app. Mail servers close an idle IMAP connection, and a browser
+**Automatic reconnect.** The app keeps your login in server memory, so it can
+log in again by itself. Mail servers close an idle IMAP connection, and a browser
 can put a background tab to sleep. The app handles both cases:
 
 - After 10 minutes without a page heartbeat, the app closes the IMAP connection
@@ -904,9 +904,12 @@ can put a background tab to sleep. The app handles both cases:
 - If the app restarts and loses the session, the page connects the same profile
   again. An encrypted profile reconnects only while its passphrase is unlocked
   in the page.
+- If the connection drops while AI Cleanup moves or deletes mail, the app logs
+  in again and runs that step one more time.
 
-A connection made with a password typed in the form does not reconnect. Click
-**Connect** again for that case.
+These rules apply to every connection: a saved profile, an OAuth sign-in, or a
+password typed in the form. Only the page reconnect after an app restart needs
+a saved profile.
 
 > **Whose app are you signing in to?** The tool ships a **public client id** for a
 > Microsoft app, so Microsoft sign-in works with **zero setup**. A public client

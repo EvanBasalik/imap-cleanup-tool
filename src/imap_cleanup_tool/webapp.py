@@ -235,6 +235,11 @@ OAUTH_FLOW_CAP = 20         # drop the oldest flows beyond this many
 
 SESSION_LOG_CAP = 50000     # keep at most this many log lines per session
 SESSION_IDLE_LIMIT = 600    # seconds: idle sessions are logged out and dropped
+# A session opened from a saved profile is not dropped when idle: its IMAP
+# connection is closed ("dormant") and opened again on the next use, so the
+# page, the log and the last result survive a sleeping browser tab.
+SESSION_DORMANT_LIMIT = 24 * 3600
+SESSION_CHECK_AFTER = 120   # seconds without API use before a NOOP check
 
 
 class RunState:
@@ -267,7 +272,12 @@ class Session:
         self.log: list[str] = []         # rolling log buffer (persists refresh)
         self.log_base = 0                # absolute index of self.log[0]
         self.last_seen = time.monotonic()
+        self.last_used = time.monotonic()   # last API call (heartbeat excluded)
         self.export: tuple[str, bytes] | None = None   # last (filename, mbox bytes)
+        # (profile name, passphrase) kept in memory only, to reconnect when the
+        # server drops the connection. None for a password typed in the form.
+        self.reconnect: tuple[str, str] | None = None
+        self.dormant = False             # conn closed by the reaper; reopen on use
 
     def touch(self) -> None:
         self.last_seen = time.monotonic()
@@ -336,8 +346,67 @@ def _network_error_hint(exc: Exception) -> str:
                               "connection reset", "broken pipe", "aborted",
                               "connection closed", "eof occurred", "bye")):
         return ("  The connection to your mailbox was closed (it may have timed "
-                "out while idle). Click Connect again, then retry.")
+                "out while idle). Run the job again: a connection from a saved "
+                "profile reconnects automatically. Otherwise click Connect first.")
     return ""
+
+
+def open_profile_conn(name: str, secret: str = ""):
+    """Log in with a saved profile. Returns ``(conn, profile_dict)``.
+
+    Raises ``profiles.ProfileError``, ``oauth.OAuthError``, ``OSError`` or
+    ``imaplib.IMAP4.error``. A rotated OAuth refresh token is saved.
+    """
+    prof = profiles.load_profile(name, secret)
+    host, port, user = prof["host"], prof["port"], prof["user"]
+    timeout = prof["timeout"]
+    if prof.get("auth_method") == "oauth":
+        def _persist(new_token: str) -> None:
+            try:
+                profiles.update_refresh_token(name, new_token, secret)
+            except profiles.ProfileError:
+                pass
+        token = oauth.access_token_for(prof, persist=_persist)
+        conn = core.connect_oauth(host, port, user, token, timeout)
+    else:
+        conn = core.connect(host, port, user, prof["password"], timeout)
+    return conn, prof
+
+
+def _conn_alive(conn) -> bool:
+    if conn is None:
+        return False
+    try:
+        typ, _ = conn.noop()
+        return typ == "OK"
+    except Exception:  # pylint: disable=broad-exception-caught
+        return False
+
+
+def ensure_conn(sess: "Session", check: bool = True) -> None:
+    """Make sure ``sess.conn`` is usable; log in again from the profile if not.
+
+    The caller must hold ``sess.lock`` (or know that no job uses the session).
+    With ``check=False`` only a dormant (closed) connection is opened again.
+    """
+    if not sess.dormant and (not check or _conn_alive(sess.conn)):
+        return
+    if not sess.reconnect:
+        if sess.dormant:
+            raise OSError("The mailbox connection is closed. Click Connect.")
+        return   # no saved login: let the caller report the real error
+    name, secret = sess.reconnect
+    old = sess.conn
+    try:
+        conn, _ = open_profile_conn(name, secret)
+    except (profiles.ProfileError, oauth.OAuthError) as exc:
+        raise OSError(f"Automatic reconnect failed: {exc}") from exc
+    if old is not None and not sess.dormant:
+        core.safe_logout(old)
+    sess.conn = conn
+    sess.dormant = False
+    sess.add_log(time.strftime("%H:%M:%S")
+                 + " INFO    Reconnected to the mailbox automatically.")
 
 
 def _start_run(session: "Session", kind: str, work) -> "RunState":
@@ -349,6 +418,7 @@ def _start_run(session: "Session", kind: str, work) -> "RunState":
         _RUN_BY_THREAD[threading.get_ident()] = run
         try:
             with session.lock:
+                ensure_conn(session)
                 work(run)
             run.status = "stopped" if run.stop.is_set() else "done"
         except core.StopRequested:
@@ -364,9 +434,30 @@ def _start_run(session: "Session", kind: str, work) -> "RunState":
             session.add_log(f"[ERROR] {exc}")
         finally:
             _RUN_BY_THREAD.pop(threading.get_ident(), None)
+            session.touch()   # a full idle window starts when the job ends
 
     threading.Thread(target=worker, daemon=True).start()
     return run
+
+
+def reap_session(sid: str, sess: "Session", now: float) -> None:
+    """Close an idle session. A profile session goes dormant, not away."""
+    running = bool(sess.run and sess.run.status == "running")
+    if running or sess.lock.locked():
+        return
+    idle = now - sess.last_seen
+    if sess.reconnect and idle <= SESSION_DORMANT_LIMIT:
+        if idle > SESSION_IDLE_LIMIT and not sess.dormant:
+            if sess.lock.acquire(blocking=False):
+                try:
+                    core.safe_logout(sess.conn)
+                    sess.dormant = True
+                finally:
+                    sess.lock.release()
+        return
+    if idle > SESSION_IDLE_LIMIT:
+        core.safe_logout(sess.conn)
+        _SESSIONS.pop(sid, None)
 
 
 def _start_reaper() -> None:
@@ -384,10 +475,7 @@ def _start_reaper() -> None:
             time.sleep(60)
             now = time.monotonic()
             for sid, sess in list(_SESSIONS.items()):
-                running = bool(sess.run and sess.run.status == "running")
-                if not running and now - sess.last_seen > SESSION_IDLE_LIMIT:
-                    core.safe_logout(sess.conn)
-                    _SESSIONS.pop(sid, None)
+                reap_session(sid, sess, now)
 
     threading.Thread(target=loop, daemon=True).start()
     _start_reaper._done = True   # type: ignore[attr-defined]
@@ -632,6 +720,18 @@ def create_app():
         if sess is None:
             raise HTTPException(440, "Not connected. Click Connect.")
         sess.touch()
+        now = time.monotonic()
+        stale = now - sess.last_used > SESSION_CHECK_AFTER
+        sess.last_used = now
+        if sess.dormant or (stale and sess.reconnect):
+            # Skip the check while a job holds the lock: the job owns the conn.
+            if sess.lock.acquire(blocking=sess.dormant):
+                try:
+                    ensure_conn(sess, check=not sess.dormant)
+                except (OSError, core.imaplib.IMAP4.error) as exc:
+                    raise HTTPException(502, str(exc)) from exc
+                finally:
+                    sess.lock.release()
         return sess
 
     def _resolve_match(match: "Match", allow_empty: bool = False):
@@ -975,30 +1075,18 @@ def create_app():
         refresh token never travels to the browser. Handles both auth methods and
         persists a rotated OAuth refresh token."""
         try:
-            prof = profiles.load_profile(body.name, body.secret)
+            conn, prof = open_profile_conn(body.name, body.secret)
         except profiles.ProfileError as exc:
             raise HTTPException(400, str(exc)) from exc
-        host, port, user = prof["host"], prof["port"], prof["user"]
-        timeout = prof["timeout"]
-        local_cache = body.local_cache or prof.get("local_cache", False)
-        try:
-            if prof.get("auth_method") == "oauth":
-                def _persist(new_token: str) -> None:
-                    try:
-                        profiles.update_refresh_token(body.name, new_token,
-                                                      body.secret)
-                    except profiles.ProfileError:
-                        pass
-                token = oauth.access_token_for(prof, persist=_persist)
-                conn = core.connect_oauth(host, port, user, token, timeout)
-            else:
-                conn = core.connect(host, port, user, prof["password"], timeout)
         except oauth.OAuthError as exc:
             raise HTTPException(502, f"OAuth sign-in failed: {exc}") from exc
         except (OSError, core.imaplib.IMAP4.error) as exc:
             raise HTTPException(502, f"Connection/login failed: {exc}") from exc
+        host, port, user = prof["host"], prof["port"], prof["user"]
+        local_cache = body.local_cache or prof.get("local_cache", False)
         sess = _start_session(conn, host, port, user, profile=body.name,
                               local_cache=local_cache)
+        sess.reconnect = (body.name, body.secret)
         return {"sid": sess.sid, "host": sess.host, "user": sess.user,
                 "folders": sess.folders, "profile": sess.profile}
 
@@ -1597,6 +1685,7 @@ def create_app():
                 core.logger.info("=> AI confirmed nothing to delete.")
                 return
             core.logger.info("AI confirmed %d sender(s) to delete.", len(confirmed))
+            ensure_conn(sess)   # the LLM step can outlast the server idle timeout
             junk = core.special_folder(sess.conn, "\\Junk") if body.flag_spam \
                 else None
             if body.flag_spam and not junk:

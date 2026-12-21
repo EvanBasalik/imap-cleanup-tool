@@ -3552,9 +3552,33 @@ $('importFileMsg').onchange=async(e)=>{
 setInterval(async()=>{
   if(!SID) return;
   try{ const s=await (await fetch('/api/session/'+SID)).json();
-    if(!s.connected){ SID=null; localStorage.removeItem('icw_sid'); knownFolders=[]; selectedFolders=['INBOX']; renderFolders(); setConnectedUI(false); setStatus(false,'session expired'); log('Session expired (idle) - reconnect to continue.'); }
+    if(!s.connected){
+      if(await autoReconnect()) return;
+      SID=null; localStorage.removeItem('icw_sid'); knownFolders=[]; selectedFolders=['INBOX']; renderFolders(); setConnectedUI(false); setStatus(false,'session expired'); log('Session expired (idle) - reconnect to continue.');
+    }
   }catch(_){}
 }, 60000);
+
+// The server keeps a saved-profile session open (it reconnects the mailbox by
+// itself). If the server lost the session (for example, after a restart),
+// connect the same saved profile again without a click. An encrypted profile
+// reconnects only if its passphrase is still unlocked in this page.
+async function autoReconnect(){
+  const name=connectedProfile; if(!name) return false;
+  const p=PROFILES.find(x=>x.name===name); if(!p) return false;
+  const secret=p.encrypted ? (unlockedSecrets[name]||'') : '';
+  if(p.encrypted && !secret) return false;
+  const keep=selectedFolders.slice();
+  try{
+    const d=await api('/api/connect-profile',{name, secret, local_cache: $('localCache')?$('localCache').checked:false});
+    applyConnected(d);
+    const names=new Set((d.folders||[]).map(f=>f.name));
+    selectedFolders=keep.filter(n=>names.has(n)); if(!selectedFolders.length) selectedFolders=['INBOX'];
+    renderFolders();
+    log('Session expired - reconnected "'+name+'" automatically.');
+    return true;
+  }catch(e){ log('[WARN] Automatic reconnect failed: '+e.message); return false; }
+}
 
 // Tooltips via Tippy.js (Popper): robust placement, flip + viewport clamping,
 // no flashing. Each .tip's .bub holds the (HTML) content; the .ic is the anchor.

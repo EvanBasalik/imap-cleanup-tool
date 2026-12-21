@@ -890,6 +890,24 @@ short-lived access tokens **silently**, so reconnecting, and **scheduled jobs**,
 run unattended. Both **IMAP** (reading/cleanup) and **SMTP** (notification emails)
 use it.
 
+**Automatic reconnect.** When you connect with a saved profile, the session
+stays open in the app. Mail servers close an idle IMAP connection, and a browser
+can put a background tab to sleep. The app handles both cases:
+
+- After 10 minutes without a page heartbeat, the app closes the IMAP connection
+  but keeps the session, its log, and the last result for 24 hours. The next
+  action logs in again from the profile.
+- Before each job, after 2 minutes without use, and before AI Cleanup deletes
+  mail after the model step, the app sends a NOOP. If the server closed the
+  connection, the app logs in again and writes "Reconnected to the mailbox
+  automatically" to the log.
+- If the app restarts and loses the session, the page connects the same profile
+  again. An encrypted profile reconnects only while its passphrase is unlocked
+  in the page.
+
+A connection made with a password typed in the form does not reconnect. Click
+**Connect** again for that case.
+
 > **Whose app are you signing in to?** The tool ships a **public client id** for a
 > Microsoft app, so Microsoft sign-in works with **zero setup**. A public client
 > has **no secret**, and tokens are minted **on your machine** - nobody else ever

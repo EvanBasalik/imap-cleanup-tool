@@ -64,6 +64,58 @@ class WebApiTests(unittest.TestCase):
     def test_log_without_session_is_rejected(self):
         self.assertEqual(self.client.get("/api/log/nope").status_code, 440)
 
+    def test_reaper_keeps_profile_session_dormant(self):
+        from imap_cleanup_tool import webapp
+
+        old = webapp.time.monotonic() - webapp.SESSION_IDLE_LIMIT - 5
+        prof = webapp.Session("sid-dorm", mock.Mock(), "h", 993, "u@x.com")
+        prof.reconnect = ("Main", "")
+        plain = webapp.Session("sid-plain", mock.Mock(), "h", 993, "u@x.com")
+        busy = webapp.Session("sid-busy", mock.Mock(), "h", 993, "u@x.com")
+        for s in (prof, plain, busy):
+            s.last_seen = old
+        sessions = {s.sid: s for s in (prof, plain, busy)}
+        with mock.patch.dict(webapp._SESSIONS, sessions, clear=True):
+            with busy.lock:
+                for sid, s in list(sessions.items()):
+                    webapp.reap_session(sid, s, webapp.time.monotonic())
+            self.assertIn("sid-dorm", webapp._SESSIONS)
+            self.assertTrue(prof.dormant)           # closed, not dropped
+            self.assertNotIn("sid-plain", webapp._SESSIONS)
+            self.assertIn("sid-busy", webapp._SESSIONS)   # a job holds the lock
+            self.assertFalse(busy.dormant)
+
+    def test_dormant_session_reconnects_on_next_call(self):
+        from imap_cleanup_tool import webapp
+
+        sess = webapp.Session("sid-wake", mock.Mock(), "h", 993, "u@x.com")
+        sess.reconnect = ("Main", "pw")
+        sess.dormant = True
+        fresh = mock.Mock()
+        fresh.list.return_value = ("OK", [])
+        with mock.patch.dict(webapp._SESSIONS, {"sid-wake": sess}):
+            with mock.patch.object(webapp, "open_profile_conn",
+                                   return_value=(fresh, {})) as opener:
+                self.client.post("/api/refresh-folders", json={"sid": "sid-wake"})
+        opener.assert_called_once_with("Main", "pw")
+        self.assertIs(sess.conn, fresh)
+        self.assertTrue(any("Reconnected" in line for line in sess.log))
+
+    def test_ensure_conn_replaces_dead_connection(self):
+        from imap_cleanup_tool import webapp
+
+        dead = mock.Mock()
+        dead.noop.side_effect = OSError("10054 forcibly closed")
+        sess = webapp.Session("sid-dead", dead, "h", 993, "u@x.com")
+        fresh = mock.Mock()
+        with mock.patch.object(webapp, "open_profile_conn",
+                               return_value=(fresh, {})):
+            webapp.ensure_conn(sess)               # no saved login: untouched
+            self.assertIs(sess.conn, dead)
+            sess.reconnect = ("Main", "")
+            webapp.ensure_conn(sess)
+        self.assertIs(sess.conn, fresh)
+
     def test_spam_flag_handles_disconnected_mailbox(self):
         from imap_cleanup_tool import webapp
 
@@ -76,7 +128,7 @@ class WebApiTests(unittest.TestCase):
                 r = self.client.post("/api/spam-flag", json={
                     "sid": sess.sid, "addresses": ["spam@x.com"], "mode": "move"})
         self.assertEqual(r.status_code, 502)
-        self.assertIn("Click Connect again", r.json()["detail"])
+        self.assertIn("reconnects automatically", r.json()["detail"])
         move.assert_not_called()
 
     def test_spam_flag_move_keeps_success_response(self):

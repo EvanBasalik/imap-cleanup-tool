@@ -2677,7 +2677,7 @@ function spamFlagProgress(p){
     '<div class="text-cream font-medium">'+escapeHtml(label)+'</div>'+
     '<div>'+escapeHtml(current)+(delPhase?'':'<span class="font-mono text-cream">'+escapeHtml(p.sender||'')+'</span>')+'</div>'+
     '<div class="h-2 w-full rounded bg-line overflow-hidden"><div class="h-2 bg-brand transition-all" style="width:'+pct+'%"></div></div>'+
-    '<div>'+escapeHtml(pct+'% · '+(p.mode==='trash'?'':'moved to Spam: '+(p.moved||0)+' · ')+'deleted: '+(p.deleted||0)+
+    '<div>'+escapeHtml(pct+'% · '+(p.mode==='trash'?'':'moved to Spam: '+(p.moved||0)+' · ')+(p.phase==='search'?'messages found so far: '+(p.found||0)+' (deletion starts in the next step) · ':'')+'deleted: '+(p.deleted||0)+
       (p.mode==='trash'?' · senders: '+(p.selected||0):' · senders with mail: '+(p.with_mail||0)+' of '+(p.selected||0))+' · elapsed '+fmtDuration(p.elapsed||0)+eta)+'</div>'+
     '</div>';
   el.classList.remove('hidden');

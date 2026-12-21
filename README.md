@@ -896,7 +896,7 @@ can put a background tab to sleep. The app handles both cases:
 
 - After 10 minutes without a page heartbeat, the app closes the IMAP connection
   but keeps the session, its log, and the last result for 24 hours. The next
-  action logs in again from the profile.
+  action logs in again.
 - Before each job, after 2 minutes without use, and before AI Cleanup deletes
   mail after the model step, the app sends a NOOP. If the server closed the
   connection, the app logs in again and writes "Reconnected to the mailbox

@@ -1425,7 +1425,10 @@ So the result is **automatic for most, plus open-the-page for the rest**. The
 
 If your selection includes senders you already unsubscribed (**`✓ done`**), it first
 asks whether to **re-do** them (e.g. if the first attempt didn't work) or **skip**
-them. If any selected sender can only be unsubscribed by **email** but you have no
+them. The app never unsubscribes from a sender on the Cleanup page
+**Exclude** list. Address entries and domain entries (`@bank.com`) both apply,
+and the summary shows how many senders it skipped for this reason.
+If any selected sender can only be unsubscribed by **email** but you have no
 active SMTP profile, a banner points you to the **Notifications** tab to set one up.
 After
 the action you get a summary (*N unsubscribed automatically, M need a manual page,

@@ -317,6 +317,28 @@ class WebApiTests(unittest.TestCase):
         self.assertIn("5.7.139", body["smtp_error"])
         self.assertIn("OAuth", body["smtp_error"])
 
+    def test_spam_unsubscribe_skips_excluded_senders(self):
+        from imap_cleanup_tool import webapp
+
+        sess = webapp.Session("sid-unsub-excl", None, "imap.x.com", 993, "u@x.com")
+        addrs = ["keep@a.com", "boss@work.com", "news@mail.bank.com"]
+        exclude = "boss@work.com\n@bank.com\n# comment"
+        with mock.patch.dict(webapp._SESSIONS, {sess.sid: sess}), \
+                mock.patch.object(webapp.spamstore, "unsub_targets",
+                                  return_value=[]) as targets, \
+                mock.patch.object(webapp.spamstore, "done_addresses",
+                                  return_value=[]), \
+                mock.patch.object(webapp, "load_ui_state",
+                                  return_value={"exclude": exclude}):
+            pre = self.client.post("/api/spam-unsub-precheck", json={
+                "sid": sess.sid, "addresses": addrs, "exclude": exclude}).json()
+            # no "exclude" in the request: the saved Exclude box applies
+            body = self.client.post("/api/spam-unsubscribe", json={
+                "sid": sess.sid, "addresses": addrs}).json()
+        self.assertEqual(pre["excluded"], 2)
+        targets.assert_called_once_with("u@x.com", ["keep@a.com"])
+        self.assertEqual((body["excluded"], body["requested"]), (2, 1))
+
     def test_browser_ai_help_needs_a_local_model(self):
         from imap_cleanup_tool import webapp, unsubscribe_browser
 

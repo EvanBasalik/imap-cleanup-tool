@@ -128,6 +128,27 @@ def save_ui_state(values: dict[str, str]) -> dict[str, str]:
         return state
 
 
+def split_excluded(addresses, exclude_text: str | None = None
+                   ) -> tuple[list[str], list[str]]:
+    """Split ``addresses`` into (kept, excluded) by the Cleanup Exclude list.
+
+    ``exclude_text`` is the Exclude box text. ``None`` uses the saved box.
+    Address entries and domain entries (with subdomains) both match.
+    """
+    if exclude_text is None:
+        exclude_text = load_ui_state().get("exclude", "")
+    addrs, domains = core.split_exclude(_parse_exclude(exclude_text))
+    kept: list[str] = []
+    excluded: list[str] = []
+    for a in addresses or []:
+        low = (a or "").strip().lower()
+        if low in addrs or core.sender_in_domains(low, domains):
+            excluded.append(a)
+        else:
+            kept.append(a)
+    return kept, excluded
+
+
 def _ai_extra_available() -> bool:
     """True if the optional ``[ai]`` extra (litellm) is importable."""
     import importlib.util
@@ -626,6 +647,8 @@ def create_app():
         skip_done: bool = False   # spam-unsubscribe: skip already-unsubscribed ones
         q: str = ""               # spam-select-all: the list's search text
         unsub: str = "all"        # spam-select-all: the list's Unsub filter
+        # spam-unsubscribe: the Cleanup page's Exclude box (None = the saved one)
+        exclude: str | None = None
 
     class SpamAddIn(BaseModel):
         sid: str
@@ -1989,7 +2012,9 @@ def create_app():
         from . import unsubscribe as unsub
         from datetime import datetime
         now = datetime.now().astimezone().isoformat(timespec="seconds")
-        targets = spamstore.unsub_targets(sess.user, body.addresses)
+        # never unsubscribe from a sender on the Cleanup page's Exclude list
+        wanted, excluded = split_excluded(body.addresses, body.exclude)
+        targets = spamstore.unsub_targets(sess.user, wanted)
         # optionally skip senders we already unsubscribed (the UI asks when the
         # selection includes some) - leaves the door open to re-do them otherwise
         skipped = 0
@@ -2093,10 +2118,12 @@ def create_app():
             core.logger.warning("Unsubscribe: the unsubscribe emails were not sent: %s",
                                 smtp_error)
         core.logger.info("Unsubscribe: %d auto, %d to open by hand, %d failed, "
-                         "%d skipped (already done).",
-                         len(done), len(manual), len(failed), skipped)
+                         "%d skipped (already done), %d skipped (excluded).",
+                         len(done), len(manual), len(failed), skipped,
+                         len(excluded))
         return {"unsubscribed": done, "manual": manual, "failed": failed,
-                "skipped": skipped, "requested": len(body.addresses or []),
+                "skipped": skipped, "excluded": len(excluded),
+                "requested": len(wanted),
                 "with_method": len(targets) + skipped,
                 "rate_limited": rate_limited,
                 "emails_sent": emails_sent, "smtp_error": smtp_error}
@@ -2127,8 +2154,9 @@ def create_app():
         skip the already-done ones.
         """
         sess = _session(body.sid)
-        return {"done": len(spamstore.done_addresses(sess.user, body.addresses)),
-                "selected": len(body.addresses or [])}
+        wanted, excluded = split_excluded(body.addresses, body.exclude)
+        return {"done": len(spamstore.done_addresses(sess.user, wanted)),
+                "excluded": len(excluded), "selected": len(body.addresses or [])}
 
     @app.post("/api/spam-select-all")
     def spam_select_all(body: SpamActionIn) -> dict[str, Any]:

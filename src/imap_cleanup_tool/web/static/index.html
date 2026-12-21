@@ -139,9 +139,11 @@ tailwind.config = { theme: { extend: {
     <div class="hidden sm:flex items-center gap-3 text-sm ml-auto">
       <button id="btnTheme" class="inline-flex items-center justify-center w-8 h-8 rounded-lg border border-line text-muted hover:text-cream hover:border-brand" title="Toggle light / dark theme" aria-label="Toggle light or dark theme"></button>
       <button id="btnTour" class="inline-flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg border border-line text-muted hover:text-cream hover:border-brand" title="Replay the guided tour"><svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>Tour</button>
+      <button id="jobBadge" class="hidden items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg border border-brand text-cream bg-brand/15" title="A mailbox job is running on the server. Click to see its progress on the Spam tab."><span class="w-2 h-2 rounded-full bg-brand animate-pulse"></span><span id="jobBadgeText">Job running</span></button>
       <span id="dot" class="w-2.5 h-2.5 rounded-full bg-muted"></span>
       <span id="status" class="text-muted">disconnected</span>
     </div>
+    <button id="jobBadgeMini" class="sm:hidden hidden items-center gap-1 text-[11px] px-2 py-1 rounded-lg border border-brand text-cream bg-brand/15" title="A mailbox job is running. Click to see its progress."><span class="w-2 h-2 rounded-full bg-brand animate-pulse"></span><span id="jobBadgeMiniText">Job</span></button>
     <!-- mobile: hamburger (with a status dot) -->
     <button id="btnMenu" class="sm:hidden ml-auto inline-flex items-center gap-2 px-3 h-10 rounded-lg border border-line text-cream hover:border-brand" aria-label="Open menu">
       <span id="dotMini" class="w-2.5 h-2.5 rounded-full bg-muted"></span>
@@ -2682,6 +2684,41 @@ function spamFlagProgress(p){
     '</div>';
   el.classList.remove('hidden');
 }
+// One page-wide monitor for the server-side spam job. It runs on every tab and
+// after a page reload, because the session ID stays in localStorage.
+const spamJob={active:false, local:false, remote:false};
+function setJobBadge(p){
+  const on=!!(p&&p.active);
+  const pct=on&&p.total?Math.min(100,Math.round(100*(p.index||0)/p.total)):0;
+  const name=on?(p.mode==='trash'?'Deleting mail':'Flagging spam'):'';
+  const text=on?(name+(p.phase&&p.phase!=='start'?' · '+pct+'%':'')+' · '+fmtDuration(p.elapsed||0)):'';
+  [['jobBadge','jobBadgeText'],['jobBadgeMini','jobBadgeMiniText']].forEach(([b,t])=>{
+    const e=$(b); if(!e) return;
+    e.classList.toggle('hidden',!on); e.classList.toggle('inline-flex',on);
+    if($(t)) $(t).textContent=b==='jobBadgeMini'?(on?pct+'%':''):text;
+  });
+  ['spamFlag','spamTrash'].forEach(id=>{ const e=$(id); if(e && on) e.disabled=true; });
+}
+async function pollSpamJob(){
+  if(!SID){ if(spamJob.active){ spamJob.active=false; setJobBadge(null); } return; }
+  let p;
+  try{ p=await (await fetch('/api/spam-flag-progress/'+encodeURIComponent(SID))).json(); }
+  catch(_){ return; /* the next poll tries again */ }
+  if(p.active){
+    if(!spamJob.active){
+      spamJob.remote=!spamJob.local;
+      if(spamJob.remote) log('A mailbox job is running on the server ('+(p.mode==='trash'?'Delete mail':'Flag as spam')+').');
+    }
+    spamJob.active=true; setJobBadge(p);
+    if(p.phase!=='start') spamFlagProgress(p);
+  } else if(spamJob.active){
+    spamJob.active=false; setJobBadge(null); updateSpamSel();
+    // The button handler shows the result when this page started the job.
+    if(spamJob.remote) spamMsg('✓ The mailbox job finished: deleted '+(p.deleted||0)+' message(s)'+(p.mode==='trash'?'':', moved '+(p.moved||0)+' to Spam')+'.','text-ok');
+  }
+}
+setInterval(pollSpamJob, 1500);
+for(const id of ['jobBadge','jobBadgeMini']) if($(id)) $(id).onclick=()=>switchTab('spam');
 function spamMsg(t,cls){
   const el=$('spamMsg'); if(!el) return;
   if(spamMsgTimer){ clearTimeout(spamMsgTimer); spamMsgTimer=null; }
@@ -3148,18 +3185,8 @@ if($('spamFlag')) $('spamFlag').onclick=async()=>{
     ]});
   if(!choice) return;
   spamMsg(choice==='delete'?'Flagging + deleting in '+folders.join(', ')+'…':'Moving to Spam from '+folders.join(', ')+'…','text-muted');
-  let polling=true;
-  (async()=>{
-    while(polling){
-      await new Promise(resolve=>setTimeout(resolve,1000));
-      if(!polling) break;
-      try{
-        const p=await (await fetch('/api/spam-flag-progress/'+encodeURIComponent(SID))).json();
-        if(polling && p.active && p.phase!=='start') spamFlagProgress(p);
-      }catch(_){ /* the next poll tries again */ }
-    }
-  })();
-  try{ const r=await api('/api/spam-flag',{sid:SID,addresses:addrs,mode:choice,folders,exclude:$('aiExclude')?$('aiExclude').value:null}).finally(()=>{polling=false;});
+  spamJob.local=true;
+  try{ const r=await api('/api/spam-flag',{sid:SID,addresses:addrs,mode:choice,folders,exclude:$('aiExclude')?$('aiExclude').value:null}).finally(()=>{spamJob.local=false;});
     let msg='✓ Flagged '+r.flagged+' sender(s) across '+(r.folders||folders).length+' folder(s): moved '+r.moved+' message(s) to "'+r.folder+'"';
     if(choice==='delete') msg+=', deleted '+r.deleted+' more';
     msg+='.';
@@ -3176,18 +3203,8 @@ if($('spamTrash')) $('spamTrash').onclick=async()=>{
   if(!(await confirmDialog({title:'Delete mail (not spam)', danger:true, okText:'Delete their mail',
     message:'This is NOT Flag as spam.\n\nThe app deletes ALL the mail from '+addrs.length+' selected sender(s) in '+folders.join(', ')+'. The mail goes to the Deleted / Trash folder.\n\nIt does not move mail to Junk, does not report spam, and does not unsubscribe. It also acts on senders on the Cleanup Exclude list.'}))) return;
   spamMsg('Deleting the mail of '+addrs.length+' sender(s) in '+folders.join(', ')+'…','text-muted');
-  let polling=true;
-  (async()=>{
-    while(polling){
-      await new Promise(resolve=>setTimeout(resolve,1000));
-      if(!polling) break;
-      try{
-        const p=await (await fetch('/api/spam-flag-progress/'+encodeURIComponent(SID))).json();
-        if(polling && p.active && p.phase!=='start') spamFlagProgress(p);
-      }catch(_){ /* the next poll tries again */ }
-    }
-  })();
-  try{ const r=await api('/api/spam-flag',{sid:SID,addresses:addrs,mode:'trash',folders}).finally(()=>{polling=false;});
+  spamJob.local=true;
+  try{ const r=await api('/api/spam-flag',{sid:SID,addresses:addrs,mode:'trash',folders}).finally(()=>{spamJob.local=false;});
     spamMsg('✓ Deleted '+r.deleted+' message(s) from '+addrs.length+' sender(s) across '+(r.folders||folders).length+' folder(s). Nothing was reported as spam.', 'text-ok');
     refreshFoldersQuiet(); }
   catch(e){ spamMsg('✗ '+e.message,'text-danger'); }

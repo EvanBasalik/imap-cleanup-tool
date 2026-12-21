@@ -1318,6 +1318,9 @@ reason + confidence) when a model was used.
   find mail, delete), the folder, the sender being acted on, "i of n", a
   progress bar, the moved and deleted counts, the elapsed time, and an estimate
   of the time left in the step.
+  While a job runs, a pulsing **Deleting mail** or **Flagging spam** badge
+  shows in the page header on every tab, with the percent and the elapsed time.
+  The badge also shows after a page reload. Click it to open the Spam tab.
   If the mailbox server closes the connection, click **Connect** again.
 - **Delete mail (not spam)** - the red, dashed button. It deletes **all** the
   mail from the selected senders in the folders selected in the Cleanup tab. The

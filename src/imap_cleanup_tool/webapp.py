@@ -128,6 +128,13 @@ def save_ui_state(values: dict[str, str]) -> dict[str, str]:
         return state
 
 
+def exclude_sets(exclude_text: str | None = None) -> tuple[set, set]:
+    """(addresses, domains) from the Exclude box text (None = the saved box)."""
+    if exclude_text is None:
+        exclude_text = load_ui_state().get("exclude", "")
+    return core.split_exclude(_parse_exclude(exclude_text))
+
+
 def split_excluded(addresses, exclude_text: str | None = None
                    ) -> tuple[list[str], list[str]]:
     """Split ``addresses`` into (kept, excluded) by the Cleanup Exclude list.
@@ -135,9 +142,7 @@ def split_excluded(addresses, exclude_text: str | None = None
     ``exclude_text`` is the Exclude box text. ``None`` uses the saved box.
     Address entries and domain entries (with subdomains) both match.
     """
-    if exclude_text is None:
-        exclude_text = load_ui_state().get("exclude", "")
-    addrs, domains = core.split_exclude(_parse_exclude(exclude_text))
+    addrs, domains = exclude_sets(exclude_text)
     kept: list[str] = []
     excluded: list[str] = []
     for a in addresses or []:
@@ -649,6 +654,8 @@ def create_app():
         unsub: str = "all"        # spam-select-all: the list's Unsub filter
         # spam-unsubscribe: the Cleanup page's Exclude box (None = the saved one)
         exclude: str | None = None
+        # spam-select-all: include the senders on the Exclude list
+        show_excluded: bool = False
 
     class SpamAddIn(BaseModel):
         sid: str
@@ -1874,11 +1881,19 @@ def create_app():
     @app.get("/api/spam/{sid}")
     def spam_list(sid: str, offset: int = 0, limit: int = 25, q: str = "",
                   unsub: str = "all", sort: str = "score",
-                  dir: str = "desc") -> dict[str, Any]:
+                  dir: str = "desc", show_excluded: bool = False
+                  ) -> dict[str, Any]:
         sess = _session(sid)
+        ex = exclude_sets()
         res = spamstore.list_addresses(sess.user, offset=offset, limit=limit,
                                        search=q, unsub=unsub, sort_by=sort,
-                                       sort_dir=dir)
+                                       sort_dir=dir,
+                                       exclude=None if show_excluded else ex)
+        # mark the excluded rows (only "Delete mail" acts on them)
+        for item in res["items"]:
+            low = item["address"].lower()
+            item["excluded"] = (low in ex[0]
+                                or core.sender_in_domains(low, ex[1]))
         # so the UI can warn when mailto-unsubscribes can't be sent (no SMTP)
         res["smtp_active"] = notifications.has_active_profile()
         res["unsub_email_total"] = spamstore.count_unsub_email(sess.user)
@@ -2164,16 +2179,22 @@ def create_app():
         (used by 'select all' bulk ops)."""
         sess = _session(body.sid)
         return {"addresses": spamstore.all_addresses(
-            sess.user, search=body.q, unsub=body.unsub)}
+            sess.user, search=body.q, unsub=body.unsub,
+            exclude=None if body.show_excluded else exclude_sets(body.exclude))}
 
     @app.post("/api/spam-flag")
     def spam_flag(body: SpamActionIn) -> dict[str, Any]:
-        """Flag senders as spam on the server.
+        """Flag senders as spam on the server, or only delete their mail.
 
         ``mode="delete"`` works like Run: move **one** of each sender's messages
         to Junk/Spam (the training signal), then **delete** the rest. ``mode="move"``
         moves **all** their inbox mail to Junk/Spam and deletes nothing. Reports
-        how many senders actually had mail.
+        how many senders actually had mail. These two modes skip the senders
+        on the Cleanup Exclude list.
+
+        ``mode="trash"`` only deletes all their mail (to the Deleted / Trash
+        folder). It reports nothing as spam and ignores the Exclude list, for
+        newsletters that are not spam.
         """
         sess = _session(body.sid)
         if sess.run and sess.run.status == "running":
@@ -2181,7 +2202,16 @@ def create_app():
         addrs = {a.strip().lower() for a in (body.addresses or []) if a.strip()}
         if not addrs:
             raise HTTPException(400, "No addresses selected.")
-        delete = body.mode == "delete"
+        trash = body.mode == "trash"
+        excluded: list[str] = []
+        if not trash:
+            kept, excluded = split_excluded(sorted(addrs), body.exclude)
+            addrs = set(kept)
+            if not addrs:
+                raise HTTPException(
+                    400, "All the selected senders are on the Cleanup Exclude "
+                         "list. Use Delete mail to delete their mail.")
+        delete = body.mode in ("delete", "trash")
         gmail = _is_gmail(sess.host)
         # Scope = the folders selected in the Cleanup tab (same as a run).
         folders = body.folders or ["INBOX"]
@@ -2208,25 +2238,28 @@ def create_app():
         # Send the core log lines of this request to the session log too.
         tid = threading.get_ident()
         _RUN_BY_THREAD[tid] = SimpleNamespace(session=sess)  # type: ignore[assignment]
+        junk = ""
         with sess.lock:
             try:
-                junk = core.special_folder(sess.conn, "\\Junk")
-                if not junk:
+                if not trash:
+                    junk = core.special_folder(sess.conn, "\\Junk")
+                if not trash and not junk:
                     raise HTTPException(
                         400, "No Spam/Junk folder found on this server.")
-                if junk in folders:
+                if junk and junk in folders:
                     raise HTTPException(
                         400, "The Junk/Spam folder is in the selected folders - "
                              "deselect it in the Cleanup tab first.")
                 for num, folder in enumerate(folders, start=1):
                     progress.update(folder=folder, folder_index=num)
-                    m, h = core.flag_senders_as_spam(
-                        sess.conn, folder, addrs, junk,
-                        per_sender=1 if delete else None,
-                        batch_size=core.UID_CHUNK_SIZE, progress=report)
-                    moved += m
-                    hit |= h
-                    progress.update(moved=moved, with_mail=len(hit))
+                    if not trash:
+                        m, h = core.flag_senders_as_spam(
+                            sess.conn, folder, addrs, junk,
+                            per_sender=1 if delete else None,
+                            batch_size=core.UID_CHUNK_SIZE, progress=report)
+                        moved += m
+                        hit |= h
+                        progress.update(moved=moved, with_mail=len(hit))
                     if delete:
                         deleted += core.process_folder(
                             sess.conn, folder, addresses=addrs, dry_run=False,
@@ -2244,14 +2277,23 @@ def create_app():
             finally:
                 progress["active"] = False
                 _RUN_BY_THREAD.pop(tid, None)
+        if trash:
+            core.logger.info("Deleted the mail of %d sender(s) (not spam) in %s: "
+                             "%d deleted.", len(addrs), ", ".join(folders),
+                             deleted)
+            return {"flagged": 0, "moved": 0, "deleted": deleted, "folder": "",
+                    "no_mail": 0, "selected": len(addrs), "mode": body.mode,
+                    "folders": folders, "excluded": 0}
         no_mail = len(addrs) - len(hit)
         core.logger.info("Flagged %d sender(s) as spam (mode=%s) in %s: %d moved "
-                         "to %r, %d deleted; %d had no mail.", len(addrs),
-                         body.mode, ", ".join(folders), moved, junk, deleted,
-                         no_mail)
+                         "to %r, %d deleted; %d had no mail; %d skipped "
+                         "(excluded).", len(addrs), body.mode,
+                         ", ".join(folders), moved, junk, deleted, no_mail,
+                         len(excluded))
         return {"flagged": len(hit), "moved": moved, "deleted": deleted,
                 "folder": junk, "no_mail": no_mail, "selected": len(addrs),
-                "mode": body.mode, "folders": folders}
+                "mode": body.mode, "folders": folders,
+                "excluded": len(excluded)}
 
     @app.get("/api/log/{sid}")
     def get_log(sid: str, cursor: int = 0) -> dict[str, Any]:

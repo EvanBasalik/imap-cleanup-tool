@@ -1319,6 +1319,18 @@ reason + confidence) when a model was used.
   progress bar, the moved and deleted counts, the elapsed time, and an estimate
   of the time left in the step.
   If the mailbox server closes the connection, click **Connect** again.
+- **Delete mail (not spam)** - the red, dashed button. It deletes **all** the
+  mail from the selected senders in the folders selected in the Cleanup tab. The
+  mail goes to the Deleted / Trash folder, so you can get it back. It does not
+  move mail to Junk, does not report spam, does not unsubscribe, and does not
+  change the list. Use it for newsletters and other mail that is not spam but
+  that you want gone. A confirmation popup shows before the app deletes mail.
+  Unlike the other actions, it also acts on senders on the Exclude list.
+- **Senders on the Cleanup Exclude list** - the Spam list hides them, and the
+  count line shows "N hidden". **Select all**, **Flag senders as spam**, and
+  **Unsubscribe** skip them. To see them, turn on **Show excluded senders**.
+  Each of these rows has an amber **excluded** badge, and only **Delete mail
+  (not spam)** acts on them.
 - **Add a sender manually** - type an address (with an optional 0-10 score) and
   **Add** to put it on this account's list yourself, alongside the AI-flagged ones.
 - **Unsubscribe (newsletters)** - select senders and click **Unsubscribe** to use

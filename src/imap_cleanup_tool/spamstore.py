@@ -213,11 +213,39 @@ _UNSUB_FILTERS = {
 }
 
 
+def _like_escape(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _exclude_where(exclude) -> tuple[str, list]:
+    """SQL that drops the excluded senders.
+
+    ``exclude`` is ``(addresses, domains)``. A domain also matches its
+    subdomains.
+    """
+    addrs, domains = exclude or ((), ())
+    where, params = "", []
+    addrs = sorted({a.strip().lower() for a in addrs if a and a.strip()})
+    if addrs:
+        where += f" AND lower(address) NOT IN ({','.join('?' * len(addrs))})"
+        params += addrs
+    for d in sorted({d.strip().lower() for d in domains if d and d.strip()}):
+        d = _like_escape(d)
+        where += (" AND lower(address) NOT LIKE ? ESCAPE '\\'"
+                  " AND lower(address) NOT LIKE ? ESCAPE '\\'")
+        params += [f"%@{d}", f"%.{d}"]
+    return where, params
+
+
 def _filter_where(account: str, search: str = "",
-                  unsub: str = "all") -> tuple[str, list]:
-    """SQL WHERE clause and params for the account, search, and Unsub filter."""
+                  unsub: str = "all", exclude=None) -> tuple[str, list]:
+    """SQL WHERE clause and params for the account, search, Unsub filter,
+    and the Exclude list (``(addresses, domains)``)."""
     account = (account or "").strip().lower()
     where, params = "account=?", [account]
+    ex_where, ex_params = _exclude_where(exclude)
+    where += ex_where
+    params += ex_params
     if (search or "").strip():
         where += " AND address LIKE ?"
         params.append(f"%{search.strip().lower()}%")
@@ -229,15 +257,17 @@ def _filter_where(account: str, search: str = "",
 
 def list_addresses(account: str, *, offset: int = 0, limit: int = 25,
                    search: str = "", unsub: str = "all", sort_by: str = "score",
-                   sort_dir: str = "desc") -> dict:
+                   sort_dir: str = "desc", exclude=None) -> dict:
     """Return {items, total, offset, limit, sort_by, sort_dir} for an account.
 
     Sorting is over the **whole** list (then paginated). ``sort_by`` is one of
     _SORTS; ``sort_dir`` is 'asc' or 'desc'. ``unsub`` filters by unsubscribe
     capability (all / auto / email / manual / none), ``done`` (already
-    unsubscribed), or ``todo`` (not unsubscribed yet).
+    unsubscribed), or ``todo`` (not unsubscribed yet). ``exclude`` is
+    ``(addresses, domains)``: those senders are hidden, and ``hidden`` gives
+    their count.
     """
-    where, params = _filter_where(account, search, unsub)
+    where, params = _filter_where(account, search, unsub, exclude)
     col = _SORTS.get(sort_by, _SORTS["score"])
     direction = "ASC" if str(sort_dir).lower() == "asc" else "DESC"
     order = f"{col} {direction}"
@@ -248,12 +278,18 @@ def list_addresses(account: str, *, offset: int = 0, limit: int = 25,
     try:
         total = conn.execute(f"SELECT COUNT(*) FROM spam WHERE {where}",
                              params).fetchone()[0]
+        hidden = 0
+        if exclude:
+            w, p = _filter_where(account, search, unsub)
+            hidden = conn.execute(f"SELECT COUNT(*) FROM spam WHERE {w}",
+                                  p).fetchone()[0] - total
         rows = conn.execute(
             f"SELECT * FROM spam WHERE {where} ORDER BY {order}"
             " LIMIT ? OFFSET ?", params + [int(limit), int(offset)]).fetchall()
     finally:
         conn.close()
     return {"items": [_row_dict(r) for r in rows], "total": total,
+            "hidden": hidden,
             "offset": int(offset), "limit": int(limit),
             "sort_by": sort_by if sort_by in _SORTS else "score",
             "sort_dir": direction.lower()}
@@ -277,10 +313,11 @@ def delete_addresses(account: str, addresses: list) -> int:
         conn.close()
 
 
-def all_addresses(account: str, *, search: str = "", unsub: str = "all") -> list:
+def all_addresses(account: str, *, search: str = "", unsub: str = "all",
+                  exclude=None) -> list:
     """Every spam address for an account that matches the search and Unsub
     filter, as the list shows them (used by 'select all' bulk ops)."""
-    where, params = _filter_where(account, search, unsub)
+    where, params = _filter_where(account, search, unsub, exclude)
     conn = _connect()
     try:
         rows = conn.execute(f"SELECT address FROM spam WHERE {where}"

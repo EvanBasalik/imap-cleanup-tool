@@ -25,6 +25,16 @@ class WebApiTests(unittest.TestCase):
     def setUpClass(cls):
         cls.client = TestClient(create_app())
 
+    def setUp(self):
+        # never read the user's real saved Exclude list (ui_state.json)
+        from imap_cleanup_tool import webapp
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        patcher = mock.patch.object(webapp.scheduler, "config_dir",
+                                    return_value=Path(tmp.name))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_meta(self):
         data = self.client.get("/api/meta").json()
         names = [p["name"] for p in data["providers"]]
@@ -184,6 +194,34 @@ class WebApiTests(unittest.TestCase):
         self.assertEqual(r.json()["deleted"], 0)
         self.assertIsNone(move.call_args.kwargs["per_sender"])
         delete.assert_not_called()
+
+    def test_spam_delete_mail_ignores_exclude_and_spam(self):
+        from imap_cleanup_tool import webapp
+
+        sess = webapp.Session("sid-spam-trash", mock.Mock(), "imap.x.com", 993,
+                              "u@x.com")
+        addrs = ["news@uncc.edu", "promo@x.com"]
+        with mock.patch.dict(webapp._SESSIONS, {sess.sid: sess}), \
+                mock.patch.object(webapp.core, "special_folder",
+                                  return_value="Junk") as junk, \
+                mock.patch.object(webapp.core, "flag_senders_as_spam",
+                                  return_value=(1, {"promo@x.com"})) as flag, \
+                mock.patch.object(webapp.core, "process_folder",
+                                  return_value=4) as delete:
+            trash = self.client.post("/api/spam-flag", json={
+                "sid": sess.sid, "addresses": addrs, "mode": "trash",
+                "exclude": "uncc.edu"})
+            self.assertEqual(trash.status_code, 200)
+            self.assertEqual(trash.json()["deleted"], 4)
+            junk.assert_not_called()
+            flag.assert_not_called()
+            self.assertEqual(delete.call_args.kwargs["addresses"], set(addrs))
+            # Flag as spam skips the excluded sender
+            spam = self.client.post("/api/spam-flag", json={
+                "sid": sess.sid, "addresses": addrs, "mode": "delete",
+                "exclude": "uncc.edu"})
+        self.assertEqual(spam.json()["excluded"], 1)
+        self.assertEqual(flag.call_args.args[2], {"promo@x.com"})
 
     def test_spam_flag_progress_shows_current_sender(self):
         from imap_cleanup_tool import webapp

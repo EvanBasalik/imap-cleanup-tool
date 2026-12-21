@@ -129,6 +129,24 @@ class SpamStoreTests(unittest.TestCase):
                 self.assertEqual(ss.delete_addresses("a@x.com", ["x@a.com"]), 1)
                 self.assertEqual(ss.all_addresses("a@x.com"), ["y@a.com"])
 
+    def test_exclude_list_hides_senders(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(ss, "config_dir", return_value=Path(tmp)):
+                ss.record_from_report("a@x.com", _report([
+                    _sender("clas-event@uncc.edu", 9),
+                    _sender("news@mail.uncc.edu", 9),
+                    _sender("boss@work.com", 9),
+                    _sender("x@notuncc.edu", 9),
+                    _sender("y@aXb.com", 9)]), "report")
+                exclude = ({"boss@work.com"}, {"uncc.edu", "a_b.com"})
+                kept = {"x@notuncc.edu", "y@axb.com"}
+                lst = ss.list_addresses("a@x.com", exclude=exclude)
+                self.assertEqual({i["address"] for i in lst["items"]}, kept)
+                self.assertEqual((lst["total"], lst["hidden"]), (2, 3))
+                self.assertEqual(
+                    set(ss.all_addresses("a@x.com", exclude=exclude)), kept)
+                self.assertEqual(ss.list_addresses("a@x.com")["hidden"], 0)
+
     def test_add_address_manual_and_count(self):
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(ss, "config_dir", return_value=Path(tmp)):

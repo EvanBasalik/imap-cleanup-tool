@@ -209,6 +209,7 @@ _UNSUB_FILTERS = {
     "manual": f"({_UNSUB_ANY} AND NOT {_UNSUB_AUTO})",
     "none": f"NOT {_UNSUB_ANY}",
     "done": _UNSUB_DONE,                  # already unsubscribed (✓ done)
+    "todo": f"NOT {_UNSUB_DONE}",         # hide the senders already done
 }
 
 
@@ -233,7 +234,8 @@ def list_addresses(account: str, *, offset: int = 0, limit: int = 25,
 
     Sorting is over the **whole** list (then paginated). ``sort_by`` is one of
     _SORTS; ``sort_dir`` is 'asc' or 'desc'. ``unsub`` filters by unsubscribe
-    capability (all / auto / email / manual / none) or ``done`` (already unsubscribed).
+    capability (all / auto / email / manual / none), ``done`` (already
+    unsubscribed), or ``todo`` (not unsubscribed yet).
     """
     where, params = _filter_where(account, search, unsub)
     col = _SORTS.get(sort_by, _SORTS["score"])

@@ -2113,6 +2113,10 @@ def create_app():
                         except notifications.NotifyError as exc:
                             reason = str(exc)      # try the link below
                             send_err = reason
+                        except Exception as exc:  # pylint: disable=broad-exception-caught
+                            # A bad mailto link fails only this sender, not the batch.
+                            reason = f"could not send the unsubscribe email: {exc}"
+                            send_err = reason
             # 2) no mailto, or the email send errored: use the https link if any
             #    (RFC 8058 one-click if advertised, else a manual confirmation page)
             if not done_it and t["http"]:

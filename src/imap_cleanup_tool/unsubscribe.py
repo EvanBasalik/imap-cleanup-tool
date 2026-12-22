@@ -127,7 +127,9 @@ def parse_list_unsubscribe(value: str, post: str = "") -> dict:
     value = _decode_mime_words(value)
     mailto = http = None
     for uri in _URI_RE.findall(value or ""):
-        u = uri.strip()
+        # A folded header can put a line break inside <...>. RFC 2369 says to
+        # ignore whitespace there.
+        u = re.sub(r"\s+", "", uri)
         low = u.lower()
         if low.startswith("mailto:") and mailto is None:
             mailto = u
@@ -145,7 +147,10 @@ def parse_mailto(uri: str) -> tuple[str, str, str]:
     params = urllib.parse.parse_qs(query)
     subject = (params.get("subject") or ["unsubscribe"])[0]
     body = (params.get("body") or ["unsubscribe"])[0]
-    return urllib.parse.unquote(addr).strip(), subject, body
+    # Header values cannot hold line breaks. Old saved links can have them.
+    to = re.sub(r"\s+", "", urllib.parse.unquote(addr))
+    subject = " ".join(subject.split()) or "unsubscribe"
+    return to, subject, body
 
 
 _ONE_CLICK_BODY = b"List-Unsubscribe=One-Click"

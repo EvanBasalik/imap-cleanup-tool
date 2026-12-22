@@ -66,6 +66,15 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(body, "unsubscribe")
 
 
+    def test_folded_header_line_break_is_removed(self):
+        r = u.parse_list_unsubscribe(
+            "<mailto:unsub-123@list.\r\n example?subject=un\r\n subscribe>")
+        self.assertEqual(r["mailto"], "mailto:unsub-123@list.example?subject=unsubscribe")
+        # A link saved before this fix still sends without a header error.
+        to, subj, _ = u.parse_mailto("mailto:unsub@list.\r\n example?subject=a%0D%0Ab")
+        self.assertEqual((to, subj), ("unsub@list.example", "a b"))
+
+
 class CoachPrefillTests(unittest.TestCase):
     def test_outlook_tracking_link_opens_coach_with_connected_email(self):
         import base64

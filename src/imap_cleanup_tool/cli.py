@@ -536,7 +536,8 @@ def _run_ai(conn, args: argparse.Namespace, folders: list[str],
             m, _h = core.flag_senders_as_spam(
                 conn, folder, confirmed, junk, per_sender=1,
                 dry_run=args.dry_run, batch_size=args.batch_size,
-                match_headers=True, cache=cache, account=user)
+                match_headers=True, cache=cache, account=user,
+                within_search=search_argument, exclude=exclude)
             core.logger.info("Reported senders as spam in %r: %d message(s) "
                              "moved to %r.", folder, m, junk)
         total += core.process_folder(

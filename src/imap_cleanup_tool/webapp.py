@@ -1764,7 +1764,8 @@ def create_app():
                             sess.conn, folder, confirmed, junk, per_sender=1,
                             dry_run=body.dry_run, batch_size=body.batch_size,
                             should_stop=rs.stop.is_set, match_headers=True,
-                            cache=_session_cache(sess), account=sess.user)
+                            cache=_session_cache(sess), account=sess.user,
+                            within_search=scope[3], exclude=exclude)
                         core.logger.info("Reported senders as spam in %r: %d "
                                          "message(s) moved to %r.", folder, m, junk)
                     # Delete only inside the scope the report used: the rule

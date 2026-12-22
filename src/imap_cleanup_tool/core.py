@@ -923,7 +923,9 @@ def flag_senders_as_spam(conn: imaplib.IMAP4_SSL, folder: str,
                          should_stop: StopCheck | None = None,
                          progress: ProgressFn | None = None,
                          match_headers: bool = False,
-                         cache=None, account: str = "") -> tuple[int, set]:
+                         cache=None, account: str = "",
+                         within_search: str | None = None,
+                         exclude: set[str] | None = None) -> tuple[int, set]:
     """Move message(s) from each sender into ``junk`` (the "report spam" signal).
 
     ``per_sender`` caps how many of each sender's (newest) messages to move;
@@ -940,7 +942,12 @@ def flag_senders_as_spam(conn: imaplib.IMAP4_SSL, folder: str,
         return 0, set()
     moved = 0
     hit: set[str] = set()
-    ordered = sorted(a for a in addresses if a)
+    ex_addrs, ex_domains = split_exclude(exclude)
+    ordered = sorted(a for a in addresses if a
+                     and a.lower() not in ex_addrs
+                     and not sender_in_domains(a, ex_domains))
+    # A rule scope: only messages that also match the rule can move.
+    in_scope = search_rule(conn, within_search) if within_search else None
     # Some servers (Outlook.com) miss many messages with SEARCH FROM. With
     # ``match_headers``, read every From header (cached) and match locally.
     by_sender: dict[str, list[bytes]] | None = None
@@ -957,6 +964,8 @@ def flag_senders_as_spam(conn: imaplib.IMAP4_SSL, folder: str,
         else:
             status, data = _search_from(conn, addr)
             uids = data[0].split() if status == "OK" and data and data[0] else []
+        if in_scope is not None:
+            uids = [u for u in uids if u in in_scope]
         if not uids:
             continue
         hit.add(addr)

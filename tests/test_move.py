@@ -217,6 +217,26 @@ class HeaderMatchTests(unittest.TestCase):
             conn, "INBOX", addresses={"a@x.com"}, dry_run=True,
             count_only=True, scan_mode="search"), 0)
 
+    def test_spam_flag_keeps_the_rule_scope_and_exclude(self):
+        class RuleConn(SearchMissConn):
+            def uid(self, cmd, *args):
+                if cmd == "SEARCH" and args[1:] == ("SUBJECT", '"sale"'):
+                    return ("OK", [b"1"])          # the rule matches uid 1 only
+                return super().uid(cmd, *args)
+        conn = RuleConn({b"1": "a@x.com", b"2": "a@x.com", b"3": "b@y.com"})
+        moved, hit = core.flag_senders_as_spam(
+            conn, "INBOX", {"a@x.com", "b@y.com"}, "Junk", per_sender=1,
+            match_headers=True, within_search='SUBJECT "sale"')
+        # Without the scope, the newest a@x.com message (uid 2) and b@y.com move.
+        self.assertEqual((moved, hit), (1, {"a@x.com"}))
+        self.assertEqual(conn.junk, {b"1": "a@x.com"})
+        conn = SearchMissConn({b"1": "a@x.com", b"3": "b@y.com"})
+        moved, hit = core.flag_senders_as_spam(
+            conn, "INBOX", {"a@x.com", "b@y.com"}, "Junk", per_sender=1,
+            match_headers=True, exclude={"@y.com"})
+        self.assertEqual((moved, hit), (1, {"a@x.com"}))
+        self.assertEqual(conn.junk, {b"1": "a@x.com"})
+
     def test_unique_folders_merges_inbox_spellings(self):
         self.assertEqual(core.unique_folders(["Inbox", "UNCC", "INBOX", "UNCC", ""]),
                          ["INBOX", "UNCC"])

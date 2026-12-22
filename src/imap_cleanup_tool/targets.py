@@ -73,6 +73,12 @@ def load_targets(path: str) -> tuple[set[str], set[str], set[str]]:
                 "(preview with a dry-run first).") from exc
 
 
+def domain_has_label(domain: str, terms) -> bool:
+    """True if a dot-less term in ``terms`` is one label of ``domain``."""
+    labels = domain.split(".")
+    return any("." not in t and t in labels for t in terms if t)
+
+
 def sender_matches(sender: str, addresses: set[str], domains: set[str],
                    exact_domains: set[str] = frozenset(),
                    include_subdomains: bool = False) -> bool:
@@ -86,6 +92,9 @@ def sender_matches(sender: str, addresses: set[str], domains: set[str],
     * a lone ``@`` entry - matches **every** sender (all messages). This keeps
       ``full`` mode consistent with server-side ``search`` mode, where
       ``SEARCH FROM "@"`` is a substring match on every address.
+    * a word with no dot (``nextdoor``) - a brand name, not a domain. It
+      matches any sender whose domain has that label, for example
+      ``reply@rs.email.nextdoor.com``.
     """
     if not sender:
         return False
@@ -93,6 +102,8 @@ def sender_matches(sender: str, addresses: set[str], domains: set[str],
         return True
     domain = sender.rsplit("@", 1)[-1]
     if domain in exact_domains or domain in domains:
+        return True
+    if domain_has_label(domain, domains):
         return True
     if include_subdomains:
         for target in domains:

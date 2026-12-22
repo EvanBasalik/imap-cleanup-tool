@@ -21,7 +21,7 @@ from email.header import decode_header, make_header
 from email.utils import parseaddr
 
 from .rules import RuleError
-from .targets import sender_matches
+from .targets import domain_has_label, sender_matches
 
 UID_CHUNK_SIZE = 500
 GMAIL_STORE_CAP = 200  # Gmail chokes on large STORE commands.
@@ -1341,15 +1341,18 @@ def sender_in_domains(sender: str, domains) -> bool:
     if not sender or "@" not in sender or not domains:
         return False
     dom = sender.rsplit("@", 1)[1].lower()
+    if domain_has_label(dom, domains):
+        return True
     return any(dom == d or dom.endswith("." + d) for d in domains)
 
 
 def _apply_exclude(conn: imaplib.IMAP4_SSL, uids, exclude, should_stop=None):
     """Drop UIDs whose sender is in ``exclude``.
 
-    Addresses use one SEARCH FROM each. A domain entry (``@example.com``) uses
-    SEARCH FROM on the domain to find candidates, then reads their From headers
-    and keeps only an exact domain or subdomain match.
+    Reads the From header of every matched UID and compares the sender with
+    the exclude addresses and domains. SEARCH FROM is not used: Outlook.com
+    misses most mail with it, so excluded mail would get through. A UID whose
+    header cannot be read stays protected (fail closed).
 
     Logs the **net** effect on the matched set (not the folder-wide From count),
     so the output reads clearly.
@@ -1361,36 +1364,16 @@ def _apply_exclude(conn: imaplib.IMAP4_SSL, uids, exclude, should_stop=None):
     shown = addrs + ["@" + d for d in doms]
     logger.info("Skipping any message from the exclude list (%d entr%s): %s",
                 len(shown), "y" if len(shown) == 1 else "ies", ", ".join(shown))
+    ordered = sorted(set(uids), key=int)
+    headers = fetch_from_headers(conn, ordered, should_stop=should_stop)
     drop: set[bytes] = set()
-
-    def _search(term: str) -> list[bytes]:
-        _check_stop(should_stop)
-        status, data = _search_from(conn, term)
-        if status != "OK":
-            # Fail CLOSED: if we cannot tell which messages are protected, we
-            # must not act on the folder at all (acting would ignore the exclude
-            # list and could delete/move mail the user asked us to keep).
-            raise RuntimeError(
-                f"Could not check the exclude list for {term!r} (the server "
-                f"answered {status}); stopping so no excluded mail is touched.")
-        return data[0].split() if data and data[0] else []
-
-    for addr in addrs:
-        drop.update(_search(addr))
-    if doms:
-        wanted = set(uids)
-        candidates: set[bytes] = set()
-        for dom in doms:
-            candidates.update(u for u in _search(dom) if u in wanted)
-        candidates -= drop
-        if candidates:
-            ordered = sorted(candidates, key=int)
-            headers = fetch_from_headers(conn, ordered, should_stop=should_stop)
-            for u in ordered:
-                if u not in headers:
-                    drop.add(u)   # fail closed: unknown sender stays protected
-                elif sender_in_domains(extract_sender_email(headers[u]), dom_set):
-                    drop.add(u)
+    for u in ordered:
+        if u not in headers:
+            drop.add(u)   # fail closed: unknown sender stays protected
+            continue
+        sender = extract_sender_email(headers[u])
+        if sender in addr_set or sender_in_domains(sender, dom_set):
+            drop.add(u)
     kept = [u for u in uids if u not in drop]
     removed = len(uids) - len(kept)
     if removed:

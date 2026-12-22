@@ -108,22 +108,32 @@ class ImapSearchFromTests(unittest.TestCase):
 
 
 class ExcludeFailClosedTests(unittest.TestCase):
-    def test_failed_exclude_search_stops_instead_of_acting(self):
+    def test_unreadable_headers_keep_the_mail_protected(self):
         class C:
             literal = None
 
             def uid(self, *a):
                 return ("NO", [b"[BADCHARSET]"])
 
-        with self.assertRaises(RuntimeError):
-            core._apply_exclude(C(), [b"1", b"2"], {"keep@x.dk"})
+        self.assertEqual(core._apply_exclude(C(), [b"1", b"2"], {"keep@x.dk"}), [])
 
-    def test_exclude_drops_matches(self):
+    def test_exclude_reads_headers_not_search(self):
+        # SEARCH FROM finds nothing (as on Outlook.com), but the From header
+        # shows that uid 2 is from an excluded address.
+        froms = {b"1": "a@other.com", b"2": "News <k@x.dk>"}
+
         class C:
             literal = None
 
-            def uid(self, *a):
-                return ("OK", [b"2"])
+            def uid(self, cmd, *a):
+                if cmd == "SEARCH":
+                    return ("OK", [b""])
+                rows = []
+                for u in a[0].split(b","):
+                    rows.append((b"%s (UID %s BODY[HEADER.FIELDS (FROM)] {0}" % (u, u),
+                                 b"From: " + froms[u].encode() + b"\r\n\r\n"))
+                    rows.append(b")")
+                return ("OK", rows)
 
         self.assertEqual(core._apply_exclude(C(), [b"1", b"2"], {"k@x.dk"}),
                          [b"1"])

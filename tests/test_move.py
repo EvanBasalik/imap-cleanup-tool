@@ -237,6 +237,14 @@ class HeaderMatchTests(unittest.TestCase):
         self.assertEqual((moved, hit), (1, {"a@x.com"}))
         self.assertEqual(conn.junk, {b"1": "a@x.com"})
 
+    def test_word_target_keeps_brand_subdomain_mail(self):
+        # "nextdoor" has no dot: it is a brand word, not a whole domain.
+        conn = StatefulSpamConn({b"1": "reply@rs.email.nextdoor.com",
+                                 b"2": "a@notnextdoor.com"})
+        conn.select("INBOX")
+        uids = core.search_targets(conn, set(), {"nextdoor"})
+        self.assertEqual(uids, {b"1"})
+
     def test_full_scan_reports_progress_and_found(self):
         conn = SearchMissConn({b"1": "a@x.com", b"2": "b@y.com", b"3": "a@x.com"})
         events: list[dict] = []

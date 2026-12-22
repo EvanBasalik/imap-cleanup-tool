@@ -2660,33 +2660,46 @@ function fmtDuration(s){
 }
 // Live status for "Flag senders as spam": the phase, the sender being acted
 // on, i of n, a progress bar, the counts so far, and the time.
+// Folder names without repeats. Any spelling of INBOX is one folder (IMAP).
+function uniqueFolders(list){
+  const out=[];
+  for(let n of list||[]){ n=(n||'').trim(); if(!n) continue; if(n.toUpperCase()==='INBOX') n='INBOX'; if(!out.includes(n)) out.push(n); }
+  return out;
+}
 function spamFlagProgress(p){
   const el=$('spamMsg'); if(!el) return;
   if(spamMsgTimer){ clearTimeout(spamMsgTimer); spamMsgTimer=null; }
   const steps = p.mode==='count'
-    ? {search:'Delete mail (not spam): counting the live mail (read-only)'}
+    ? {start:'Counting the live mail (read-only): connecting', search:'Delete mail (not spam): counting the live mail (read-only)',
+       scan:'Counting the live mail (read-only): reading the From headers'}
     : p.mode==='trash'
-    ? {search:'Delete mail (not spam), step 1 of 2: finding mail', expunge:'Delete mail, step 2 of 2: deleting',
+    ? {start:'Delete mail (not spam): connecting', scan:'Delete mail (not spam), step 1 of 2: reading the From headers',
+       search:'Delete mail (not spam), step 1 of 2: finding mail', expunge:'Delete mail, step 2 of 2: deleting',
        delete:'Delete mail, step 2 of 2: flagging deleted', gmail_trash:'Delete mail, step 2 of 2: moving to Trash', move:'Delete mail, step 2 of 2: moving to Deleted'}
-    : {report:'Step 1 of 3: reporting to Spam', search:'Step 2 of 3: finding mail to delete',
+    : {start:'Flag as spam: connecting', scan:'Reading the From headers to find the mail',
+       report:'Step 1 of 3: reporting to Spam', search:'Step 2 of 3: finding mail to delete',
     expunge:'Step 3 of 3: deleting', delete:'Step 3 of 3: flagging deleted', gmail_trash:'Step 3 of 3: moving to Trash', move:'Step 3 of 3: moving to Deleted'};
   const delPhase=['expunge','delete','gmail_trash','move'].includes(p.phase);
-  const unit=delPhase?'message':'sender';
+  // These phases count messages, not senders.
+  const msgPhase=delPhase||p.phase==='scan';
+  const starting=p.phase==='start';
+  const unit=msgPhase?'message':'sender';
   const total=p.total||0, idx=p.index||0;
   const pct=total?Math.min(100,Math.round(100*idx/total)):0;
   let eta='';
   if(idx>0 && total>idx && p.phase_started) eta=' · about '+fmtDuration((p.elapsed-p.phase_started)*(total-idx)/idx)+' left in this step';
   const folder=(p.folders&&p.folders.length>1)?(' (folder '+p.folder_index+' of '+p.folders.length+')'):'';
   const label=(steps[p.phase]||p.phase)+' in '+(p.folder||'')+folder;
-  const current=delPhase?(idx+' of '+total+' '+unit+'(s)'):(unit+' '+idx+' of '+total+': ');
+  const current=starting?'Opening the folder…':msgPhase?(idx.toLocaleString()+' of '+total.toLocaleString()+' '+unit+'(s)'):(unit+' '+idx+' of '+total+': ');
   el.className='rounded-lg border px-3 py-2 text-xs mb-3 border-line text-muted bg-panel2';
   const stats = p.mode==='count'
     ? pct+'% · messages found so far: '+(p.found||0)+' (nothing is deleted yet) · senders: '+(p.selected||0)+' · elapsed '+fmtDuration(p.elapsed||0)+eta
     : null;
   el.innerHTML='<div class="flex flex-col gap-1.5">'+
     '<div class="text-cream font-medium">'+escapeHtml(label)+'</div>'+
-    '<div>'+escapeHtml(current)+(delPhase?'':'<span class="font-mono text-cream">'+escapeHtml(p.sender||'')+'</span>')+'</div>'+
-    '<div class="h-2 w-full rounded bg-line overflow-hidden"><div class="h-2 bg-brand transition-all" style="width:'+pct+'%"></div></div>'+
+    '<div>'+escapeHtml(current)+(msgPhase||starting?'':'<span class="font-mono text-cream">'+escapeHtml(p.sender||'')+'</span>')+'</div>'+
+    // Before the first numbers arrive, a pulsing full bar shows the job is alive.
+    '<div class="h-2 w-full rounded bg-line overflow-hidden"><div class="h-2 bg-brand transition-all'+(starting?' animate-pulse':'')+'" style="width:'+(starting?100:pct)+'%"></div></div>'+
     '<div>'+escapeHtml(stats!==null?stats:pct+'% · '+(p.mode==='trash'?'':'moved to Spam: '+(p.moved||0)+' · ')+(p.phase==='search'?'messages found so far: '+(p.found||0)+' (deletion starts in the next step) · ':'')+'deleted: '+(p.deleted||0)+
       (p.mode==='trash'?' · senders: '+(p.selected||0):' · senders with mail: '+(p.with_mail||0)+' of '+(p.selected||0))+' · elapsed '+fmtDuration(p.elapsed||0)+eta)+'</div>'+
     '</div>';
@@ -2698,7 +2711,7 @@ const spamJob={active:false, local:false, remote:false};
 function setJobBadge(p){
   const on=!!(p&&p.active);
   const pct=on&&p.total?Math.min(100,Math.round(100*(p.index||0)/p.total)):0;
-  const name=on?(p.mode==='trash'?'Deleting mail':'Flagging spam'):'';
+  const name=on?(p.mode==='count'?'Counting mail':p.mode==='trash'?'Deleting mail':'Flagging spam'):'';
   const text=on?(name+(p.phase&&p.phase!=='start'?' · '+pct+'%':'')+' · '+fmtDuration(p.elapsed||0)):'';
   [['jobBadge','jobBadgeText'],['jobBadgeMini','jobBadgeMiniText']].forEach(([b,t])=>{
     const e=$(b); if(!e) return;
@@ -2718,7 +2731,7 @@ async function pollSpamJob(){
       if(spamJob.remote) log('A mailbox job is running on the server ('+(p.mode==='trash'?'Delete mail':'Flag as spam')+').');
     }
     spamJob.active=true; setJobBadge(p);
-    if(p.phase!=='start') spamFlagProgress(p);
+    spamFlagProgress(p);
   } else if(spamJob.active){
     spamJob.active=false; setJobBadge(null); updateSpamSel();
     // The button handler shows the result when this page started the job.
@@ -3192,7 +3205,7 @@ if($('spamUnsub')) $('spamUnsub').onclick=async()=>{
 };
 if($('spamFlag')) $('spamFlag').onclick=async()=>{
   const addrs=[...spamState.sel]; if(!addrs.length) return;
-  const folders = selectedFolders.length?selectedFolders:['INBOX'];
+  const folders = uniqueFolders(selectedFolders.length?selectedFolders:['INBOX']);
   const choice=await choiceDialog({
     title:'Flag senders as spam',
     message:'For '+addrs.length+' selected sender(s), the tool scans the folders selected in the Cleanup tab ('+folders.join(', ')+'), finds their mail there, and reports them as spam (so the server routes their FUTURE mail to spam). Choose what to do with the current mail:',
@@ -3216,7 +3229,7 @@ if($('spamFlag')) $('spamFlag').onclick=async()=>{
 // unsubscribe, and the Exclude list does not apply.
 if($('spamTrash')) $('spamTrash').onclick=async()=>{
   const addrs=[...spamState.sel]; if(!addrs.length) return;
-  const folders = selectedFolders.length?selectedFolders:['INBOX'];
+  const folders = uniqueFolders(selectedFolders.length?selectedFolders:['INBOX']);
   // Count the live mail first: the Msgs column comes from the last AI report
   // and can be out of date (for example after an earlier delete).
   spamMsg('Counting the live mail of '+addrs.length+' sender(s) in '+folders.join(', ')+' (read-only)…','text-muted');

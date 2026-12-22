@@ -246,16 +246,25 @@ def fetch_from_headers(conn: imaplib.IMAP4_SSL, uids: list[bytes],
                        batch_size: int = UID_CHUNK_SIZE,
                        should_stop: StopCheck | None = None,
                        *, cache=None, account: str = "", folder: str = "",
-                       uidvalidity: str = "") -> dict[bytes, str]:
+                       uidvalidity: str = "",
+                       progress: ProgressFn | None = None) -> dict[bytes, str]:
     """Fetch the 'From' header for all UIDs, in batches.
 
     With a ``cache`` (headercache.HeaderCache) and a known ``uidvalidity``, the
     raw From header is read from the local cache for UIDs we have already seen;
     only **new** UIDs are fetched, and the result is written back. The From header
     never changes, so this is always safe.
+
+    ``progress`` (optional) gets ``{"phase": "scan", "index", "total"}`` after
+    the cache read and after each batch, for a live progress bar.
     """
     results: dict[bytes, str] = {}
     total = len(uids)
+
+    def tick() -> None:
+        if progress is not None:
+            progress({"phase": "scan", "index": len(results), "total": total,
+                      "sender": ""})
 
     use_cache = cache is not None and bool(uidvalidity)
     cached: dict[str, str] = {}
@@ -277,6 +286,7 @@ def fetch_from_headers(conn: imaplib.IMAP4_SSL, uids: list[bytes],
     missing = [u for u in uids if u.decode() not in cached]
     new_rows: dict[str, str] = {}
     done = 0
+    tick()
     logger.info("Fetching headers in batches of %d ...", batch_size)
     for i in range(0, len(missing), batch_size):
         _check_stop(should_stop)
@@ -299,6 +309,7 @@ def fetch_from_headers(conn: imaplib.IMAP4_SSL, uids: list[bytes],
                 new_rows[uid.decode()] = value
         done += len(chunk)
         logger.info("  ... fetched headers %d/%d", done, len(missing))
+        tick()
         if use_cache and len(new_rows) >= CACHE_FLUSH_ROWS:
             # Save as we go: a dropped connection keeps the headers fetched so far.
             _cache_put(cache.put_from, account, folder, uidvalidity, new_rows)
@@ -891,7 +902,8 @@ def move_uids(conn: imaplib.IMAP4_SSL, uids: list[bytes], dest: str,
 def sender_uids(conn: imaplib.IMAP4_SSL, folder: str, addresses: set[str],
                 batch_size: int = UID_CHUNK_SIZE,
                 should_stop: StopCheck | None = None, *,
-                cache=None, account: str = "") -> dict[str, list[bytes]]:
+                cache=None, account: str = "",
+                progress: ProgressFn | None = None) -> dict[str, list[bytes]]:
     """Map each address to its UIDs in the selected ``folder``, from the From headers.
 
     Exact address match, case-insensitive. Reads the headers from ``cache``
@@ -907,7 +919,7 @@ def sender_uids(conn: imaplib.IMAP4_SSL, folder: str, addresses: set[str],
     uidvalidity = _read_uidvalidity(conn) if cache is not None else ""
     headers = fetch_from_headers(conn, data[0].split(), batch_size, should_stop,
                                  cache=cache, account=account, folder=folder,
-                                 uidvalidity=uidvalidity)
+                                 uidvalidity=uidvalidity, progress=progress)
     for uid, value in headers.items():
         sender = extract_sender_email(value).lower()
         if sender in wanted:
@@ -953,7 +965,8 @@ def flag_senders_as_spam(conn: imaplib.IMAP4_SSL, folder: str,
     by_sender: dict[str, list[bytes]] | None = None
     if match_headers:
         by_sender = sender_uids(conn, folder, set(ordered), batch_size,
-                                should_stop, cache=cache, account=account)
+                                should_stop, cache=cache, account=account,
+                                progress=progress)
     for num, addr in enumerate(ordered, start=1):
         _check_stop(should_stop)
         if progress is not None:
@@ -1705,7 +1718,7 @@ def process_folder(conn: imaplib.IMAP4_SSL, folder: str, *,
         logger.info("Folder %r: scanning %d message(s).", folder, len(all_uids))
         headers = fetch_from_headers(conn, all_uids, batch_size, should_stop,
                                      cache=cache, account=account, folder=folder,
-                                     uidvalidity=uidvalidity)
+                                     uidvalidity=uidvalidity, progress=progress)
         matched = []
         for uid, value in headers.items():
             sender = extract_sender_email(value)
@@ -1713,6 +1726,10 @@ def process_folder(conn: imaplib.IMAP4_SSL, folder: str, *,
                               exact_domains or set(), include_subdomains):
                 matched.append(uid)
                 logger.info("  MATCH  uid=%s  <%s>", uid.decode(), sender)
+        if progress is not None:
+            progress({"phase": "scan", "index": len(all_uids),
+                      "total": len(all_uids), "sender": "",
+                      "found": len(matched)})
 
     if within_search and matched:
         in_scope = search_rule(conn, within_search)

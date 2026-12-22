@@ -237,6 +237,17 @@ class HeaderMatchTests(unittest.TestCase):
         self.assertEqual((moved, hit), (1, {"a@x.com"}))
         self.assertEqual(conn.junk, {b"1": "a@x.com"})
 
+    def test_full_scan_reports_progress_and_found(self):
+        conn = SearchMissConn({b"1": "a@x.com", b"2": "b@y.com", b"3": "a@x.com"})
+        events: list[dict] = []
+        n = core.process_folder(conn, "INBOX", addresses={"a@x.com"},
+                                dry_run=True, count_only=True, scan_mode="full",
+                                batch_size=1, progress=events.append)
+        self.assertEqual(n, 2)
+        scans = [(e["index"], e["total"]) for e in events if e["phase"] == "scan"]
+        self.assertEqual(scans[:4], [(0, 3), (1, 3), (2, 3), (3, 3)])
+        self.assertEqual(events[-1]["found"], 2)
+
     def test_unique_folders_merges_inbox_spellings(self):
         self.assertEqual(core.unique_folders(["Inbox", "UNCC", "INBOX", "UNCC", ""]),
                          ["INBOX", "UNCC"])

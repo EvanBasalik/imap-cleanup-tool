@@ -1321,14 +1321,24 @@ reason + confidence) when a model was used.
   While a job runs, a pulsing **Deleting mail** or **Flagging spam** badge
   shows in the page header on every tab, with the percent and the elapsed time.
   The badge also shows after a page reload. Click it to open the Spam tab.
-  If the mailbox server closes the connection, click **Connect** again.
+  If the mailbox server closes the connection, the job logs in again (up to
+  3 times) and continues. The deleted count keeps the mail deleted before the drop.
 - **Delete mail (not spam)** - the red, dashed button. It deletes **all** the
   mail from the selected senders in the folders selected in the Cleanup tab. The
   mail goes to the Deleted / Trash folder, so you can get it back. It does not
   move mail to Junk, does not report spam, does not unsubscribe, and does not
   change the list. Use it for newsletters and other mail that is not spam but
-  that you want gone. A confirmation popup shows before the app deletes mail.
-  Unlike the other actions, it also acts on senders on the Exclude list.
+  that you want gone. Unlike the other actions, it also acts on senders on the
+  Exclude list.
+  First, the app counts the live mail of the selected senders (read-only). The
+  **Msgs** column comes from the last AI report, so it can be out of date. If
+  the count is 0, the app stops and tells you. If not, the confirmation popup
+  shows "Found now: N message(s) (the AI report said M)".
+- **Send to Cleanup** - adds the selected addresses to the **Target list** on
+  the Cleanup tab and opens that tab. Use it when you want a dry run first,
+  **Full scan** (it reads every From header and does not depend on the server
+  search index), or a schedule. The Cleanup Exclude list applies there, so use
+  **Delete mail (not spam)** for excluded senders.
 - **Senders on the Cleanup Exclude list** - the Spam list hides them, and the
   count line shows "N hidden". **Select all**, **Flag senders as spam**, and
   **Unsubscribe** skip them. To see them, turn on **Show excluded senders**.

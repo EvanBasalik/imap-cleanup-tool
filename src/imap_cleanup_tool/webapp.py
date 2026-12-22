@@ -2183,6 +2183,61 @@ def create_app():
             sess.user, search=body.q, unsub=body.unsub,
             exclude=None if body.show_excluded else exclude_sets(body.exclude))}
 
+    @app.post("/api/spam-count")
+    def spam_count(body: SpamActionIn) -> dict[str, Any]:
+        """Count the live mail of the selected senders (read-only).
+
+        Delete mail calls this first. The Msgs column comes from the last AI
+        report and can be out of date, so the UI shows both numbers. It uses
+        the same server-side search as Delete mail and changes nothing.
+        """
+        sess = _session(body.sid)
+        if sess.run and sess.run.status == "running":
+            raise HTTPException(409, "An operation is already running.")
+        addrs = {a.strip().lower() for a in (body.addresses or []) if a.strip()}
+        if not addrs:
+            raise HTTPException(400, "No addresses selected.")
+        folders = body.folders or ["INBOX"]
+        progress: dict[str, Any] = {
+            "active": True, "mode": "count", "selected": len(addrs),
+            "folders": folders, "folder": "", "folder_index": 0,
+            "phase": "start", "index": 0, "total": 0, "sender": "",
+            "moved": 0, "deleted": 0, "with_mail": 0, "started": time.time()}
+        _FLAG_PROGRESS[sess.sid] = progress
+        found = 0
+        by_folder: dict[str, int] = {}
+
+        def report(update: dict) -> None:
+            if update.get("phase") != progress.get("phase"):
+                progress["phase_started"] = int(time.time() - progress["started"])
+            progress.update(update)
+            if "found" in update:
+                progress["found"] = found + update["found"]
+
+        with sess.lock:
+            try:
+                ensure_conn(sess)
+                for num, folder in enumerate(folders, start=1):
+                    progress.update(folder=folder, folder_index=num)
+                    n = with_reconnect(sess, lambda f=folder: core.process_folder(
+                        sess.conn, f, addresses=addrs, dry_run=True,
+                        count_only=True, scan_mode="search", progress=report),
+                        retries=3)
+                    by_folder[folder] = n
+                    found += n
+            except (OSError, core.imaplib.IMAP4.error) as exc:
+                detail = f"Count failed: {exc}{_network_error_hint(exc)}"
+                sess.add_log(f"[NETWORK ERROR] {detail}")
+                raise HTTPException(502, detail) from exc
+            finally:
+                progress["active"] = False
+        reported = spamstore.report_messages(sess.user, sorted(addrs))
+        core.logger.info("Live count for %d sender(s) in %s: %d message(s) now "
+                         "(the AI report said %d).", len(addrs),
+                         ", ".join(folders), found, reported)
+        return {"found": found, "reported": reported, "by_folder": by_folder,
+                "selected": len(addrs), "folders": folders}
+
     @app.post("/api/spam-flag")
     def spam_flag(body: SpamActionIn) -> dict[str, Any]:
         """Flag senders as spam on the server, or only delete their mail.

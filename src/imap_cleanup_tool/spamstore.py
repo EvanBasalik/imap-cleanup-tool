@@ -313,6 +313,28 @@ def delete_addresses(account: str, addresses: list) -> int:
         conn.close()
 
 
+def report_messages(account: str, addresses: list) -> int:
+    """Sum of the saved message counts (the Msgs column) for the addresses.
+
+    The counts come from the last AI report, so they can be out of date.
+    """
+    account = (account or "").strip().lower()
+    addrs = sorted({a.strip().lower() for a in (addresses or []) if a and a.strip()})
+    total = 0
+    conn = _connect()
+    try:
+        for i in range(0, len(addrs), 500):
+            chunk = addrs[i:i + 500]
+            qs = ",".join("?" * len(chunk))
+            row = conn.execute(
+                f"SELECT COALESCE(SUM(messages), 0) FROM spam "
+                f"WHERE account=? AND address IN ({qs})", [account] + chunk).fetchone()
+            total += int(row[0] or 0)
+        return total
+    finally:
+        conn.close()
+
+
 def all_addresses(account: str, *, search: str = "", unsub: str = "all",
                   exclude=None) -> list:
     """Every spam address for an account that matches the search and Unsub

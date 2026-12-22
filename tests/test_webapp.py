@@ -223,6 +223,31 @@ class WebApiTests(unittest.TestCase):
         self.assertEqual(spam.json()["excluded"], 1)
         self.assertEqual(flag.call_args.args[2], {"promo@x.com"})
 
+    def test_spam_count_compares_live_mail_with_report(self):
+        from imap_cleanup_tool import spamstore, webapp
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        sess = webapp.Session("sid-spam-count", mock.Mock(), "imap.x.com", 993,
+                              "u@x.com")
+        with mock.patch.object(spamstore, "db_path",
+                               return_value=Path(tmp.name) / "spam.sqlite"), \
+                mock.patch.dict(webapp._SESSIONS, {sess.sid: sess}), \
+                mock.patch.object(webapp.core, "process_folder",
+                                  return_value=0) as count:
+            spamstore.record_from_report("u@x.com", {"senders": [
+                {"sender": "coach@x.com", "flagged": True, "count": 3794},
+                {"sender": "promo@x.com", "flagged": True, "count": 6}]})
+            r = self.client.post("/api/spam-count", json={
+                "sid": sess.sid, "addresses": ["coach@x.com", "promo@x.com"],
+                "folders": ["INBOX"]})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["found"], 0)
+        self.assertEqual(r.json()["reported"], 3800)
+        # read-only: a dry-run count, nothing is deleted
+        self.assertTrue(count.call_args.kwargs["dry_run"])
+        self.assertTrue(count.call_args.kwargs["count_only"])
+
     def test_spam_delete_mail_reconnects_after_drop(self):
         from imap_cleanup_tool import webapp
 

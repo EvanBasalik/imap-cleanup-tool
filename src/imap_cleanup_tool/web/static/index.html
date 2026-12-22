@@ -924,6 +924,9 @@ tailwind.config = { theme: { extend: {
       <button id="spamTrash" class="px-3 py-1.5 rounded-lg border-2 border-dashed border-danger/70 bg-danger/10 text-danger hover:bg-danger/20 text-sm flex items-center gap-1.5" disabled><span id="spamTrashLabel">🗑 Delete mail (not spam)</span>
         <span class="tip"><span class="ic">i</span><span class="bub"><b>Different from Flag as spam.</b> Deletes <b>all</b> the mail from the selected senders in the <b>folders selected in the Cleanup tab</b>. The mail goes to the Deleted / Trash folder, so you can get it back. Nothing goes to Junk, the server is <b>not</b> told it is spam, and nothing is unsubscribed. Use it for newsletters you want gone. It <b>also acts on excluded senders</b>: turn on <b>Show excluded senders</b> to select them.</span></span>
       </button>
+      <button id="spamToCleanup" type="button" class="px-3 py-1.5 rounded-lg border border-line text-cream hover:border-brand text-sm flex items-center gap-1.5" disabled><span id="spamToCleanupLabel">Send to Cleanup</span>
+        <span class="tip"><span class="ic">i</span><span class="bub">Adds the selected addresses to the <b>Target list</b> on the Cleanup tab and opens that tab. There you can do a <b>dry run</b> first, use <b>Full scan</b> (it reads every From header and does not depend on the server search index), or save the job on a <b>schedule</b>. Note: the Cleanup <b>Exclude list</b> still applies there, so excluded senders are skipped. Use <b>Delete mail</b> for those.</span></span>
+      </button>
       <button id="spamRemove" class="px-3 py-1.5 rounded-lg border border-line text-danger hover:underline text-sm" disabled>Remove from list</button>
     </div>
     <p class="text-xs text-muted mb-3">Browser control opens unsubscribe links in a separate window. Auto-submit needs its own checkbox.
@@ -2660,7 +2663,9 @@ function fmtDuration(s){
 function spamFlagProgress(p){
   const el=$('spamMsg'); if(!el) return;
   if(spamMsgTimer){ clearTimeout(spamMsgTimer); spamMsgTimer=null; }
-  const steps = p.mode==='trash'
+  const steps = p.mode==='count'
+    ? {search:'Delete mail (not spam): counting the live mail (read-only)'}
+    : p.mode==='trash'
     ? {search:'Delete mail (not spam), step 1 of 2: finding mail', expunge:'Delete mail, step 2 of 2: deleting',
        delete:'Delete mail, step 2 of 2: flagging deleted', gmail_trash:'Delete mail, step 2 of 2: moving to Trash', move:'Delete mail, step 2 of 2: moving to Deleted'}
     : {report:'Step 1 of 3: reporting to Spam', search:'Step 2 of 3: finding mail to delete',
@@ -2675,11 +2680,14 @@ function spamFlagProgress(p){
   const label=(steps[p.phase]||p.phase)+' in '+(p.folder||'')+folder;
   const current=delPhase?(idx+' of '+total+' '+unit+'(s)'):(unit+' '+idx+' of '+total+': ');
   el.className='rounded-lg border px-3 py-2 text-xs mb-3 border-line text-muted bg-panel2';
+  const stats = p.mode==='count'
+    ? pct+'% · messages found so far: '+(p.found||0)+' (nothing is deleted yet) · senders: '+(p.selected||0)+' · elapsed '+fmtDuration(p.elapsed||0)+eta
+    : null;
   el.innerHTML='<div class="flex flex-col gap-1.5">'+
     '<div class="text-cream font-medium">'+escapeHtml(label)+'</div>'+
     '<div>'+escapeHtml(current)+(delPhase?'':'<span class="font-mono text-cream">'+escapeHtml(p.sender||'')+'</span>')+'</div>'+
     '<div class="h-2 w-full rounded bg-line overflow-hidden"><div class="h-2 bg-brand transition-all" style="width:'+pct+'%"></div></div>'+
-    '<div>'+escapeHtml(pct+'% · '+(p.mode==='trash'?'':'moved to Spam: '+(p.moved||0)+' · ')+(p.phase==='search'?'messages found so far: '+(p.found||0)+' (deletion starts in the next step) · ':'')+'deleted: '+(p.deleted||0)+
+    '<div>'+escapeHtml(stats!==null?stats:pct+'% · '+(p.mode==='trash'?'':'moved to Spam: '+(p.moved||0)+' · ')+(p.phase==='search'?'messages found so far: '+(p.found||0)+' (deletion starts in the next step) · ':'')+'deleted: '+(p.deleted||0)+
       (p.mode==='trash'?' · senders: '+(p.selected||0):' · senders with mail: '+(p.with_mail||0)+' of '+(p.selected||0))+' · elapsed '+fmtDuration(p.elapsed||0)+eta)+'</div>'+
     '</div>';
   el.classList.remove('hidden');
@@ -2822,6 +2830,8 @@ document.querySelectorAll('#tab-spam .spam-sort').forEach(s=> s.onclick=()=>{
 function updateSpamSel(){
   const n=spamState.sel.size; $('spamFlag').disabled=!n; $('spamRemove').disabled=!n;
   if($('spamTrash')) $('spamTrash').disabled=!n;
+  if($('spamToCleanup')) $('spamToCleanup').disabled=!n;
+  if($('spamToCleanupLabel')) $('spamToCleanupLabel').textContent='Send to Cleanup'+(n?' ('+n+')':'');
   if($('spamTrashLabel')) $('spamTrashLabel').textContent = '🗑 Delete mail (not spam)'+(n?' ('+n+')':'');
   if($('spamSelInfo')){ $('spamSelInfo').classList.toggle('hidden',!n); $('spamSelCount').textContent=n; }
   if($('spamUnsub')) $('spamUnsub').disabled=!n;
@@ -2855,6 +2865,13 @@ function addDomainsToTargets(domains){
   updateJobSummary();
   return fresh;
 }
+if($('spamToCleanup')) $('spamToCleanup').onclick=()=>{
+  const addrs=[...spamState.sel]; if(!addrs.length) return;
+  const fresh=addDomainsToTargets(addrs);
+  switchTab('cleanup');
+  log('Added '+fresh.length+' address(es) to the target list ('+(addrs.length-fresh.length)+' were already in it). Do a dry run first. The Exclude list applies.');
+  toast('Added '+fresh.length+' address(es) to the Cleanup target list.');
+};
 if($('spamAddDomains')) $('spamAddDomains').onclick=()=>{
   const fresh=addDomainsToTargets(spamSelDomains());
   spamMsg('Added '+fresh.length+' domain(s) to the target list. Review the list on the Cleanup tab.','text-ok');
@@ -3200,8 +3217,19 @@ if($('spamFlag')) $('spamFlag').onclick=async()=>{
 if($('spamTrash')) $('spamTrash').onclick=async()=>{
   const addrs=[...spamState.sel]; if(!addrs.length) return;
   const folders = selectedFolders.length?selectedFolders:['INBOX'];
-  if(!(await confirmDialog({title:'Delete mail (not spam)', danger:true, okText:'Delete their mail',
-    message:'This is NOT Flag as spam.\n\nThe app deletes ALL the mail from '+addrs.length+' selected sender(s) in '+folders.join(', ')+'. The mail goes to the Deleted / Trash folder.\n\nIt does not move mail to Junk, does not report spam, and does not unsubscribe. It also acts on senders on the Cleanup Exclude list.'}))) return;
+  // Count the live mail first: the Msgs column comes from the last AI report
+  // and can be out of date (for example after an earlier delete).
+  spamMsg('Counting the live mail of '+addrs.length+' sender(s) in '+folders.join(', ')+' (read-only)…','text-muted');
+  spamJob.local=true;
+  let c;
+  try{ c=await api('/api/spam-count',{sid:SID,addresses:addrs,folders}).finally(()=>{spamJob.local=false;}); }
+  catch(e){ spamMsg('✗ '+e.message,'text-danger'); return; }
+  if(!c.found){
+    spamMsg('Nothing to delete: the server finds 0 messages from these '+addrs.length+' sender(s) in '+folders.join(', ')+'. The Msgs column ('+c.reported+') comes from the last AI report, so it is out of date. Run a new AI report, or use Send to Cleanup with Full scan to examine every message.','text-warn');
+    return;
+  }
+  if(!(await confirmDialog({title:'Delete mail (not spam)', danger:true, okText:'Delete '+c.found+' message(s)',
+    message:'This is NOT Flag as spam.\n\nFound now: '+c.found+' message(s) from '+addrs.length+' selected sender(s) in '+folders.join(', ')+' (the AI report said '+c.reported+').\n\nThe app deletes ALL of them. The mail goes to the Deleted / Trash folder.\n\nIt does not move mail to Junk, does not report spam, and does not unsubscribe. It also acts on senders on the Cleanup Exclude list.'}))) return;
   spamMsg('Deleting the mail of '+addrs.length+' sender(s) in '+folders.join(', ')+'…','text-muted');
   spamJob.local=true;
   try{ const r=await api('/api/spam-flag',{sid:SID,addresses:addrs,mode:'trash',folders}).finally(()=>{spamJob.local=false;});

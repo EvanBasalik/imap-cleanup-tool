@@ -223,6 +223,33 @@ class WebApiTests(unittest.TestCase):
         self.assertEqual(spam.json()["excluded"], 1)
         self.assertEqual(flag.call_args.args[2], {"promo@x.com"})
 
+    def test_spam_delete_mail_reconnects_after_drop(self):
+        from imap_cleanup_tool import webapp
+
+        dead, fresh = mock.Mock(), mock.Mock()
+        dead.noop.side_effect = ConnectionResetError("idle drop")
+        fresh.noop.return_value = ("OK", [b""])
+        sess = webapp.Session("sid-spam-drop", dead, "imap.x.com", 993, "u@x.com")
+        sess.reconnect = mock.Mock(return_value=fresh)
+        calls: list = []
+
+        def fake_delete(conn, folder, **kwargs):
+            calls.append(conn)
+            if len(calls) == 1:
+                kwargs["progress"]({"phase": "move", "index": 2, "total": 5})
+                raise ConnectionResetError("[WinError 10054] reset")
+            return 3
+
+        with mock.patch.dict(webapp._SESSIONS, {sess.sid: sess}), \
+                mock.patch.object(webapp.core, "process_folder",
+                                  side_effect=fake_delete):
+            r = self.client.post("/api/spam-flag", json={
+                "sid": sess.sid, "addresses": ["news@x.com"], "mode": "trash"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["deleted"], 5)   # 2 before the drop + 3 after
+        self.assertEqual(sess.reconnect.call_count, 2)
+        self.assertEqual(len(calls), 2)
+
     def test_spam_flag_progress_shows_current_sender(self):
         from imap_cleanup_tool import webapp
 

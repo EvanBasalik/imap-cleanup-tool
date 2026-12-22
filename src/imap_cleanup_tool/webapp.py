@@ -425,19 +425,20 @@ def is_conn_error(exc: BaseException) -> bool:
     return isinstance(exc, (OSError, core.imaplib.IMAP4.abort))
 
 
-def with_reconnect(sess: "Session", step):
-    """Run ``step()``. If the connection drops, log in again and run it one
-    more time. Use only for a step that is safe to repeat."""
-    try:
-        return step()
-    except Exception as exc:  # pylint: disable=broad-exception-caught
-        if not (sess.reconnect and is_conn_error(exc)):
-            raise
-        core.logger.warning("Mailbox connection dropped (%s) - reconnecting "
-                            "and trying again.", exc)
-        sess.dormant = True        # force a new login
-        ensure_conn(sess)
-        return step()
+def with_reconnect(sess: "Session", step, retries: int = 1):
+    """Run ``step()``. If the connection drops, log in again and run it again,
+    up to ``retries`` times. Use only for a step that is safe to repeat."""
+    for attempt in range(retries + 1):
+        try:
+            return step()
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            if attempt >= retries or not (sess.reconnect and is_conn_error(exc)):
+                raise
+            core.logger.warning("Mailbox connection dropped (%s) - reconnecting "
+                                "and trying again.", exc)
+            sess.dormant = True        # force a new login
+            ensure_conn(sess)
+    raise AssertionError("unreachable")
 
 
 def ensure_conn(sess: "Session", check: bool = True) -> None:
@@ -2241,8 +2242,12 @@ def create_app():
         junk = ""
         with sess.lock:
             try:
+                # The connection can drop while the page is idle (Outlook closes
+                # idle connections), so log in again first if it is dead.
+                ensure_conn(sess)
                 if not trash:
-                    junk = core.special_folder(sess.conn, "\\Junk")
+                    junk = with_reconnect(
+                        sess, lambda: core.special_folder(sess.conn, "\\Junk"))
                 if not trash and not junk:
                     raise HTTPException(
                         400, "No Spam/Junk folder found on this server.")
@@ -2253,25 +2258,35 @@ def create_app():
                 for num, folder in enumerate(folders, start=1):
                     progress.update(folder=folder, folder_index=num)
                     if not trash:
-                        m, h = core.flag_senders_as_spam(
-                            sess.conn, folder, addrs, junk,
+                        m, h = with_reconnect(sess, lambda f=folder: core.flag_senders_as_spam(
+                            sess.conn, f, addrs, junk,
                             per_sender=1 if delete else None,
-                            batch_size=core.UID_CHUNK_SIZE, progress=report)
+                            batch_size=core.UID_CHUNK_SIZE, progress=report),
+                            retries=3)
                         moved += m
                         hit |= h
                         progress.update(moved=moved, with_mail=len(hit))
                     if delete:
-                        deleted += core.process_folder(
-                            sess.conn, folder, addresses=addrs, dry_run=False,
-                            # Delete = move to the Deleted / Trash folder
-                            # (recoverable), not a permanent expunge.
-                            gmail_trash=gmail,
-                            batch_size=core.UID_CHUNK_SIZE, scan_mode="search",
-                            account=sess.user, pending=_pending_store(),
-                            progress=report)
+                        def delete_step(f=folder) -> int:
+                            nonlocal deleted
+                            # After a reconnect, keep the count deleted before
+                            # the drop. The retry finds only the rest.
+                            deleted = progress["deleted"]
+                            return core.process_folder(
+                                sess.conn, f, addresses=addrs, dry_run=False,
+                                # Delete = move to the Deleted / Trash folder
+                                # (recoverable), not a permanent expunge.
+                                gmail_trash=gmail,
+                                batch_size=core.UID_CHUNK_SIZE, scan_mode="search",
+                                account=sess.user, pending=_pending_store(),
+                                progress=report)
+                        # Call first: delete_step can reset ``deleted``.
+                        done = with_reconnect(sess, delete_step, retries=3)
+                        deleted += done
                         progress["deleted"] = deleted
             except (OSError, core.imaplib.IMAP4.error) as exc:
-                detail = f"Flag-as-spam failed: {exc}{_network_error_hint(exc)}"
+                job = "Delete mail" if trash else "Flag-as-spam"
+                detail = f"{job} failed: {exc}{_network_error_hint(exc)}"
                 sess.add_log(f"[NETWORK ERROR] {detail}")
                 raise HTTPException(502, detail) from exc
             finally:

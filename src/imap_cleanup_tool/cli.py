@@ -88,6 +88,11 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
                         help="Heuristic spam-score threshold 0-10 (default 6).")
     parser.add_argument("--ai-sample", type=int, default=5,
                         help="Sample emails per flagged sender (default 5).")
+    parser.add_argument("--exclude", metavar="ADDR", action="append",
+                        default=[],
+                        help="Never act on mail from this sender (repeatable). "
+                             "Use @domain.com to exclude a domain. Also applies "
+                             "to --ai-cleanup.")
     parser.add_argument("--ai-exclude", metavar="ADDR", action="append",
                         default=[],
                         help="Extra sender to exclude from the AI report "
@@ -342,7 +347,9 @@ def _run_operation(conn, args: argparse.Namespace, folders: list[str]) -> None:
             batch_size=args.batch_size, scan_mode=args.scan_mode,
             gmail_trash=args.gmail_trash, move=args.move,
             dest_folder=args.dest_folder, cache=cache,
-            account=getattr(args, "user", "") or "")
+            account=getattr(args, "user", "") or "",
+            exclude={a.strip() for a in getattr(args, "exclude", None) or []
+                     if a.strip()} or None)
     verb = "would be acted on" if args.dry_run else "acted on"
     core.logger.info("Done. %d message(s) %s in total.", total, verb)
     kind = "Move" if args.move else "Cleanup"
@@ -396,7 +403,7 @@ def _run_ai(conn, args: argparse.Namespace, folders: list[str],
         return 2
 
     weights = _parse_ai_weights(args.ai_weight) or None
-    exclude = {a.strip() for a in args.ai_exclude if a.strip()}
+    exclude = {a.strip() for a in args.ai_exclude + (getattr(args, "exclude", None) or []) if a.strip()}
     if not args.ai_include_self:
         exclude.add(user)
 
@@ -453,7 +460,7 @@ def _run_ai(conn, args: argparse.Namespace, folders: list[str],
         known_spam = None
         if getattr(args, "ai_check_spam", True):
             from . import spamstore
-            known_spam = set(spamstore.all_addresses(user))
+            known_spam = spamstore.confirmed_addresses(user)
         try:
             ev = ai.evaluate(report, cfg, record_cost=recorder,
                              known_spam=known_spam)
@@ -534,7 +541,8 @@ def _run_ai(conn, args: argparse.Namespace, folders: list[str],
         total += core.process_folder(
             conn, folder, addresses=confirmed, dry_run=args.dry_run,
             expunge=args.expunge, gmail_trash=gmail,
-            batch_size=args.batch_size, scan_mode="search")
+            batch_size=args.batch_size, scan_mode="search",
+            within_search=search_argument, exclude=exclude)
     verb = "would be deleted" if args.dry_run else "deleted"
     core.logger.info("Done. %d message(s) %s.", total, verb)
     _notify_cli(args, folders, total, gmail=gmail, kind="AI Cleanup")

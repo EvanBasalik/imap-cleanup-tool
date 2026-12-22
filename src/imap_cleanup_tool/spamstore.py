@@ -349,6 +349,23 @@ def all_addresses(account: str, *, search: str = "", unsub: str = "all",
     return [r["address"] for r in rows]
 
 
+def confirmed_addresses(account: str) -> set[str]:
+    """Saved senders that an LLM verdict marked for deletion.
+
+    The list also keeps flagged senders with a "keep" verdict or no verdict,
+    for review. Those are NOT approved for deletion, so AI Cleanup must send
+    them to the LLM again instead of deleting their mail.
+    """
+    account = (account or "").strip().lower()
+    conn = _connect()
+    try:
+        rows = conn.execute("SELECT address FROM spam WHERE account=?"
+                            " AND verdict_delete=1", (account,)).fetchall()
+    finally:
+        conn.close()
+    return {r["address"] for r in rows}
+
+
 def count(account: str) -> int:
     """How many spam addresses are saved for an account."""
     account = (account or "").strip().lower()

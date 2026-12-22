@@ -160,14 +160,18 @@ def connect_oauth(host: str, port: int, user: str, access_token: str,
 
 
 def safe_logout(conn: imaplib.IMAP4_SSL | None) -> None:
-    """Close and log out, ignoring errors. Accepts None."""
+    """Log out, ignoring errors. Accepts None.
+
+    No CLOSE: in a read-write mailbox, CLOSE expunges every message that has
+    the ``\\Deleted`` flag. That includes mail the user flagged in another client,
+    and mail this tool flagged when expunge was off. LOGOUT does not expunge.
+    """
     if conn is None:
         return
-    for method in ("close", "logout"):
-        try:
-            getattr(conn, method)()
-        except (OSError, imaplib.IMAP4.error):
-            pass
+    try:
+        conn.logout()
+    except (OSError, imaplib.IMAP4.error):
+        pass
 
 
 def list_folders(conn: imaplib.IMAP4_SSL) -> list[str]:
@@ -393,8 +397,11 @@ def search_targets(conn: imaplib.IMAP4_SSL, addresses: set[str],
 
     ``progress`` (optional) gets a dict before each term, for a live status line.
 
-    Note: server-side SEARCH FROM is a substring match, so the exact-domain
-    (``*@``) distinction is not enforced here - it only applies to ``full`` mode.
+    Server-side SEARCH FROM is a substring match: ``FROM "bob@x.com"`` also
+    finds ``jimbob@x.com``, and ``FROM "x.com"`` finds ``notx.com``. So we
+    fetch the From header of each candidate and keep only real matches: the
+    exact address, the exact ``*@`` domain, or a bare domain and its dotted
+    subdomains.
     """
     found: set[bytes] = set()
     terms = sorted(addresses | domains | (exact_domains or set()))
@@ -416,7 +423,48 @@ def search_targets(conn: imaplib.IMAP4_SSL, addresses: set[str],
         if uids:
             found.update(uids)
             logger.info("      -> %d match(es)", len(uids))
-    return found
+    return _keep_real_sender_matches(conn, found, addresses, domains,
+                                     exact_domains or set(), should_stop)
+
+
+def _from_addresses(conn: imaplib.IMAP4_SSL, uids: list[bytes],
+                    should_stop: StopCheck | None = None) -> dict[bytes, str]:
+    """Return ``{uid: sender address}`` from a header-only FETCH, in chunks."""
+    result: dict[bytes, str] = {}
+    for i in range(0, len(uids), UID_CHUNK_SIZE):
+        _check_stop(should_stop)
+        chunk = uids[i:i + UID_CHUNK_SIZE]
+        status, rows = conn.uid("FETCH", b",".join(chunk),
+                                "(UID BODY.PEEK[HEADER.FIELDS (FROM)])")
+        if status != "OK" or not rows:
+            continue
+        for part in rows:
+            if not (isinstance(part, tuple) and len(part) >= 2 and part[1]):
+                continue
+            uid = _extract_uid(part[0])
+            value = message_from_string(
+                part[1].decode(errors="replace")).get("From", "")
+            if uid is not None:
+                result[uid] = extract_sender_email(str(value))
+    return result
+
+
+def _keep_real_sender_matches(conn: imaplib.IMAP4_SSL, found: set[bytes],
+                              addresses: set[str], domains: set[str],
+                              exact_domains: set[str],
+                              should_stop: StopCheck | None = None) -> set[bytes]:
+    """Drop UIDs that SEARCH FROM matched only as a substring."""
+    if not found or "@" in addresses:
+        return found
+    senders = _from_addresses(conn, sorted(found, key=int), should_stop)
+    kept = {uid for uid, addr in senders.items()
+            if sender_matches(addr, addresses, domains, exact_domains,
+                              include_subdomains=True)}
+    dropped = len(found) - len(kept)
+    if dropped:
+        logger.info("      dropped %d message(s) whose sender only looked like "
+                    "a target (substring match).", dropped)
+    return kept
 
 
 def _search_address_split(conn: imaplib.IMAP4_SSL, address: str) -> list[bytes]:
@@ -434,23 +482,9 @@ def _search_address_split(conn: imaplib.IMAP4_SSL, address: str) -> list[bytes]:
                             "FROM", f'"{domain}"')
     if status != "OK" or not data or not data[0]:
         return []
-    candidates = data[0].split()
     want = address.lower()
-    kept: list[bytes] = []
-    for i in range(0, len(candidates), UID_CHUNK_SIZE):
-        chunk = candidates[i:i + UID_CHUNK_SIZE]
-        status, rows = conn.uid("FETCH", b",".join(chunk),
-                                "(UID BODY.PEEK[HEADER.FIELDS (FROM)])")
-        if status != "OK" or not rows:
-            continue
-        for part in rows:
-            if not (isinstance(part, tuple) and len(part) >= 2 and part[1]):
-                continue
-            uid = _extract_uid(part[0])
-            text = part[1].decode(errors="replace")
-            value = text.split(":", 1)[1].strip() if ":" in text else ""
-            if uid is not None and extract_sender_email(value) == want:
-                kept.append(uid)
+    kept = [uid for uid, addr in _from_addresses(conn, data[0].split()).items()
+            if addr == want]
     if kept:
         logger.info("      full-address SEARCH missed %d message(s) from %r; "
                     "found them with a split search.", len(kept), address)
@@ -579,6 +613,47 @@ def _supports_uidplus(conn: imaplib.IMAP4_SSL) -> bool:
         return False
 
 
+def expunge_only(conn: imaplib.IMAP4_SSL, uids: list[bytes], *,
+                 uidplus: bool | None = None) -> str:
+    """Expunge only ``uids`` (already flagged ``\\Deleted``); return the status.
+
+    With UIDPLUS this is ``UID EXPUNGE``. Without it, a plain EXPUNGE would also
+    remove other messages that have the ``\\Deleted`` flag (for example, mail
+    the user flagged in another client). So we remove that flag from those
+    other messages, EXPUNGE, and then put the flag back.
+    """
+    if uidplus is None:
+        uidplus = _supports_uidplus(conn)
+    if not uids:
+        return "OK"
+    if uidplus:
+        status, _ = conn.uid("EXPUNGE", b",".join(uids))
+        return status
+    ours = {bytes(u) for u in uids}
+    others: list[bytes] = []
+    status, data = conn.uid("SEARCH", None, "DELETED")
+    if status == "OK" and data and data[0]:
+        others = [u for u in data[0].split() if u not in ours]
+    if others:
+        for i in range(0, len(others), UID_CHUNK_SIZE):
+            fstatus, _ = conn.uid("STORE", b",".join(others[i:i + UID_CHUNK_SIZE]),
+                                  "-FLAGS", r"(\Deleted)")
+            if fstatus != "OK":
+                logger.warning("Cannot protect other deleted mail; "
+                               "skipping the EXPUNGE.")
+                for j in range(0, i, UID_CHUNK_SIZE):
+                    conn.uid("STORE", b",".join(others[j:j + UID_CHUNK_SIZE]),
+                             "+FLAGS", r"(\Deleted)")
+                return "NO"
+    try:
+        status, _ = conn.expunge()
+    finally:
+        for i in range(0, len(others), UID_CHUNK_SIZE):
+            conn.uid("STORE", b",".join(others[i:i + UID_CHUNK_SIZE]),
+                     "+FLAGS", r"(\Deleted)")
+    return status
+
+
 def flag_and_expunge(conn: imaplib.IMAP4_SSL, uids: list[bytes], *,
                      batch_size: int = UID_CHUNK_SIZE,
                      should_stop: StopCheck | None = None,
@@ -607,10 +682,7 @@ def flag_and_expunge(conn: imaplib.IMAP4_SSL, uids: list[bytes], *,
                            len(chunk))
             continue
         try:
-            if uidplus:
-                estatus, _ = conn.uid("EXPUNGE", joined)
-            else:
-                estatus, _ = conn.expunge()
+            estatus = expunge_only(conn, chunk, uidplus=uidplus)
             if estatus == "OK":
                 removed += len(chunk)
                 if on_done is not None:
@@ -768,6 +840,7 @@ def move_uids(conn: imaplib.IMAP4_SSL, uids: list[bytes], dest: str,
     logger.info("%s %d message(s) to %r in batches of %d ...",
                 "Moving" if has_move else "Copying", total, dest, batch_size)
     copied: list[bytes] = []
+    copied_all: list[bytes] = []
     for i in range(0, total, batch_size):
         _check_stop(should_stop)
         chunk = uids[i:i + batch_size]
@@ -777,7 +850,9 @@ def move_uids(conn: imaplib.IMAP4_SSL, uids: list[bytes], dest: str,
         else:
             status, _ = conn.uid("COPY", ids, qdest)
             if status == "OK":
-                conn.uid("STORE", ids, "+FLAGS", r"(\Deleted)")
+                fstatus, _ = conn.uid("STORE", ids, "+FLAGS", r"(\Deleted)")
+                if fstatus == "OK":
+                    copied_all.extend(chunk)
         if status == "OK":
             processed += len(chunk)
             if on_done is not None:
@@ -789,7 +864,7 @@ def move_uids(conn: imaplib.IMAP4_SSL, uids: list[bytes], dest: str,
             logger.warning("Failed to move a chunk of %d message(s).", len(chunk))
         logger.info("  ... moved %d/%d", min(i + batch_size, total), total)
     if not has_move:
-        conn.expunge()   # finalize the copy-then-delete move
+        expunge_only(conn, copied_all)   # finalize the copy-then-delete move
         if on_done is not None and copied:
             on_done(copied)
     return processed
@@ -1508,8 +1583,13 @@ def process_folder(conn: imaplib.IMAP4_SSL, folder: str, *,
                    cache=None, account: str = "",
                    exclude: set[str] | None = None,
                    pending=None,
-                   progress: ProgressFn | None = None) -> int:
+                   progress: ProgressFn | None = None,
+                   within_search: str | None = None) -> int:
     """Scan one folder and act on matching messages. Returns count acted on.
+
+    ``within_search`` (optional) is a compiled rule that limits the scope: a
+    message must match it as well as the sender targets. AI Cleanup uses this,
+    so a run scoped by a rule deletes only mail inside that rule.
 
     With ``pending`` (a pending.PendingStore) a real run saves the matched UIDs
     before it acts and removes each batch the server accepts. If the connection
@@ -1569,6 +1649,9 @@ def process_folder(conn: imaplib.IMAP4_SSL, folder: str, *,
                 matched.append(uid)
                 logger.info("  MATCH  uid=%s  <%s>", uid.decode(), sender)
 
+    if within_search and matched:
+        in_scope = search_rule(conn, within_search)
+        matched = [u for u in matched if u in in_scope]
     matched = _apply_exclude(conn, matched, exclude, should_stop)
     if not matched:
         logger.info("No matching messages in %r.", folder)

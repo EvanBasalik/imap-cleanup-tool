@@ -1597,7 +1597,7 @@ def create_app():
             recorder = None
             if model_cfg.get("track_costs"):
                 recorder = lambda p, c, co: llm.log_cost(body.model, p, c, co)
-            known_spam = (set(spamstore.all_addresses(sess.user))
+            known_spam = (spamstore.confirmed_addresses(sess.user)
                           if getattr(body, "check_spam", True) else None)
             try:
                 ev = ai.evaluate(report, model_cfg, should_stop=rs.stop.is_set,
@@ -1766,10 +1766,13 @@ def create_app():
                             should_stop=rs.stop.is_set)
                         core.logger.info("Reported senders as spam in %r: %d "
                                          "message(s) moved to %r.", folder, m, junk)
+                    # Delete only inside the scope the report used: the rule
+                    # (if any) and the excluded senders still apply.
                     total += core.process_folder(
                         sess.conn, folder, addresses=confirmed, dry_run=body.dry_run,
                         expunge=body.expunge, gmail_trash=gmail,
                         batch_size=body.batch_size, scan_mode="search",
+                        within_search=scope[3], exclude=exclude,
                         should_stop=rs.stop.is_set, account=sess.user,
                         pending=None if body.dry_run else _pending_store())
                 return total
@@ -2500,7 +2503,32 @@ def create_app():
             args += ["--notify-profile", nprof]
         for folder in (body.folders or ["INBOX"]):
             args += ["--folder", folder]
+        # The Exclude box applies to every job kind, the same as a manual run.
+        for addr in sorted(_parse_exclude(body.exclude_text)):
+            args += ["--exclude", addr]
+
+        def match_args() -> list[str]:
+            """--rule / --targets for the Cleanup-tab match ([] if none)."""
+            if body.match_mode == "rule" and body.rule_tree:
+                try:
+                    return ["--rule",
+                            node_from_dict(body.rule_tree).to_expression()]
+                except (RuleError, KeyError, TypeError) as exc:
+                    raise HTTPException(400, f"Invalid rule: {exc}") from exc
+            if body.match_mode != "rule" and (body.targets_text or "").strip():
+                # Save the pasted target list so the scheduled CLI can read it.
+                try:
+                    parse_targets_text(body.targets_text)  # validate
+                except ValueError as exc:
+                    raise HTTPException(400, str(exc)) from exc
+                tpath = scheduler.config_dir() / f"{name}.targets.txt"
+                tpath.write_text(body.targets_text, encoding="utf-8")
+                return ["--targets", str(tpath)]
+            return []
+
         if body.ai_cleanup:
+            # Same scope as an interactive AI run: the rule or target list.
+            args += match_args()
             args += ["--ai-cleanup",
                      "--ai-threshold", str(body.ai_threshold),
                      "--ai-sample", str(int(body.ai_sample)), "--yes"]
@@ -2536,22 +2564,11 @@ def create_app():
             except ValueError as exc:
                 raise HTTPException(400, str(exc)) from exc
             return scheduler.Job(name=name, args=args, schedule=sched, label=label)
+        matched = [] if body.empty_folder else match_args()
         if body.empty_folder:
             args.append("--empty-folder")
-        elif body.match_mode == "rule" and body.rule_tree:
-            try:
-                args += ["--rule", node_from_dict(body.rule_tree).to_expression()]
-            except (RuleError, KeyError, TypeError) as exc:
-                raise HTTPException(400, f"Invalid rule: {exc}") from exc
-        elif (body.targets_text or "").strip():
-            # Persist the pasted target list to a file so the scheduled CLI can read it.
-            try:
-                parse_targets_text(body.targets_text)  # validate
-            except ValueError as exc:
-                raise HTTPException(400, str(exc)) from exc
-            tpath = scheduler.config_dir() / f"{name}.targets.txt"
-            tpath.write_text(body.targets_text, encoding="utf-8")
-            args += ["--targets", str(tpath)]
+        elif matched:
+            args += matched
         elif body.move:
             pass   # move-all: no target list / rule -> the CLI moves every message
         else:

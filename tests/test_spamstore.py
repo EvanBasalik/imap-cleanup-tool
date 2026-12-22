@@ -22,6 +22,17 @@ def _sender(addr, score, flagged=True, verdict=None):
 
 
 class SpamStoreTests(unittest.TestCase):
+    def test_confirmed_addresses_skips_keep_and_unjudged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(ss, "config_dir", return_value=Path(tmp)):
+                rep = _report([
+                    _sender("del@x.com", 9, verdict={"delete": True}),
+                    _sender("keep@x.com", 9, verdict={"delete": False}),
+                    _sender("none@x.com", 9)])
+                ss.record_from_report("me@x.com", rep, "ai")
+                self.assertEqual(ss.confirmed_addresses("me@x.com"),
+                                 {"del@x.com"})
+
     def test_record_only_flagged_and_per_account(self):
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(ss, "config_dir", return_value=Path(tmp)):

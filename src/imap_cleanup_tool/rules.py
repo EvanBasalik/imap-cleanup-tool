@@ -135,6 +135,10 @@ class Group:
             for ct in child_tokens:
                 tokens.extend(ct)
             return tokens
+        # OR takes exactly one search key on each side. An AND group gives
+        # several keys, so it needs parentheses: OR (a b) c, not OR a b c.
+        child_tokens = [_one_key(c, ct)
+                        for c, ct in zip(self.children, child_tokens)]
         # OR: fold pairs from the right.
         folded = child_tokens[-1]
         for ct in reversed(child_tokens[:-1]):
@@ -151,6 +155,23 @@ class Group:
         self.validate()
         joiner = f" {self.op} "
         return "(" + joiner.join(c.to_expression() for c in self.children) + ")"
+
+
+def _multi_key(node) -> bool:
+    """True if ``node`` compiles to more than one IMAP search key."""
+    if isinstance(node, Group):
+        if len(node.children) == 1:
+            return _multi_key(node.children[0])
+        return node.op == "AND"
+    return False
+
+
+def _one_key(node, tokens: list[str]) -> list[str]:
+    """Wrap the tokens of a multi-key node in parentheses (one search key)."""
+    if not _multi_key(node):
+        return tokens
+    return ["(" + tokens[0]] + tokens[1:-1] + [tokens[-1] + ")"] \
+        if len(tokens) > 1 else ["(" + tokens[0] + ")"]
 
 
 def node_from_dict(data: dict):

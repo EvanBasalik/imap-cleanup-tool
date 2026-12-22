@@ -132,6 +132,10 @@ class StatefulSpamConn:
                 if u in self.inbox:
                     self.deleted.add(u)
             return ("OK", [b""])
+        if cmd == "FETCH":
+            return ("OK", [(b"1 (UID %s BODY[HEADER.FIELDS (FROM)] {1}" % u,
+                            b"From: " + self.inbox[u].encode() + b"\r\n")
+                           for u in args[0].split(b",") if u in self.inbox])
         return ("OK", [b""])
 
     def expunge(self):
@@ -312,11 +316,15 @@ class BatchExpungeConn:
 
     def uid(self, cmd, *args):
         if cmd == "SEARCH":
-            return ("OK", [b" ".join(sorted(self.mailbox, key=int)) or None])
+            pool = self.flagged if "DELETED" in args else self.mailbox
+            return ("OK", [b" ".join(sorted(pool, key=int)) or None])
         if cmd == "STORE":
             for u in args[0].split(b","):
                 if u in self.mailbox:
-                    self.flagged.add(u)
+                    if args[1] == "-FLAGS":
+                        self.flagged.discard(u)
+                    else:
+                        self.flagged.add(u)
             return ("OK", [b""])
         if cmd == "EXPUNGE":                       # UIDPLUS: only these UIDs
             batch = args[0].split(b",")
@@ -372,6 +380,89 @@ class BatchExpungeTests(unittest.TestCase):
         self.assertEqual(conn.uid_expunge_batches, [300, 300, 300, 300])
 
 
+class ScopedExpungeTests(unittest.TestCase):
+    """Expunge must never remove a message the tool did not flag."""
+
+    def test_non_uidplus_expunge_keeps_other_deleted_messages(self):
+        conn = BatchExpungeConn(5, uidplus=False)
+        conn.flagged = {b"1"}                      # flagged by another client
+        conn.uid("STORE", b"2,3", "+FLAGS", r"(\Deleted)")
+        core.expunge_only(conn, [b"2", b"3"])
+        self.assertEqual(conn.mailbox, {b"1", b"4", b"5"})
+        self.assertEqual(conn.flagged, {b"1"})     # its flag is put back
+
+    def test_uidplus_expunge_names_only_our_uids(self):
+        conn = BatchExpungeConn(5, uidplus=True)
+        conn.flagged = {b"1"}
+        conn.uid("STORE", b"2", "+FLAGS", r"(\Deleted)")
+        core.expunge_only(conn, [b"2"])
+        self.assertEqual(conn.mailbox, {b"1", b"3", b"4", b"5"})
+        self.assertEqual(conn.plain_expunge_calls, 0)
+
+    def test_safe_logout_never_closes(self):
+        calls = []
+
+        class Conn:
+            def close(self):
+                calls.append("close")
+
+            def logout(self):
+                calls.append("logout")
+
+        core.safe_logout(Conn())
+        self.assertEqual(calls, ["logout"])
+
+
+class RuleScopeTests(unittest.TestCase):
+    def test_within_search_limits_deletes_to_the_rule(self):
+        conn = BatchExpungeConn(5, uidplus=True)
+        real = core.search_rule
+
+        def fake(c, arg, *a, **k):
+            if arg == "SCOPE":
+                return [b"2", b"3"]
+            return real(c, arg, *a, **k)
+
+        from unittest import mock
+        with mock.patch.object(core, "search_rule", side_effect=fake):
+            n = core.process_folder(conn, "INBOX", search_argument="ALL",
+                                    dry_run=False, expunge=True,
+                                    scan_mode="search", within_search="SCOPE")
+        self.assertEqual(n, 2)
+        self.assertEqual(conn.mailbox, {b"1", b"4", b"5"})
+
+
+class FromFetchConn:
+    """Answers a header FETCH with a fixed From address for each UID."""
+
+    def __init__(self, senders):
+        self.senders = senders
+
+    def uid(self, cmd, *args):
+        rows = []
+        for u in args[0].split(b","):
+            head = f"From: X <{self.senders[u]}>\r\n\r\n".encode()
+            rows.append((b"1 (UID " + u + b" BODY[HEADER.FIELDS (FROM)] {9}",
+                         head))
+            rows.append(b")")
+        return ("OK", rows)
+
+
+class RealSenderMatchTests(unittest.TestCase):
+    def test_substring_from_matches_are_dropped(self):
+        conn = FromFetchConn({b"1": "a@x.com", b"2": "a@notx.com",
+                              b"3": "a@x.com.evil.net", b"4": "a@sub.x.com"})
+        kept = core._keep_real_sender_matches(
+            conn, {b"1", b"2", b"3", b"4"}, set(), {"x.com"}, set())
+        self.assertEqual(kept, {b"1", b"4"})
+
+    def test_address_target_drops_longer_local_part(self):
+        conn = FromFetchConn({b"1": "bob@x.com", b"2": "notbob@x.com"})
+        kept = core._keep_real_sender_matches(
+            conn, {b"1", b"2"}, {"bob@x.com"}, set(), set())
+        self.assertEqual(kept, {b"1"})
+
+
 class DeleteFolderTests(unittest.TestCase):
     def test_protected_set_detection(self):
         prot = core.protected_folder_names(FakeConn())
@@ -410,6 +501,11 @@ class CliArgsTests(unittest.TestCase):
     def test_delete_folder_flag_parses(self):
         args = cli.parse_args(["--delete-folder", "Receipts"])
         self.assertEqual(args.delete_folder, "Receipts")
+
+    def test_exclude_flag_parses(self):
+        args = cli.parse_args(["--targets", "t.txt", "--exclude", "a@b.com",
+                               "--exclude", "@c.org"])
+        self.assertEqual(args.exclude, ["a@b.com", "@c.org"])
 
     def test_ai_cleanup_flags_parse(self):
         args = cli.parse_args(["--ai-cleanup", "--ai-model", "gpt",

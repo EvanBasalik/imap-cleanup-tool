@@ -609,6 +609,33 @@ class WebApiTests(unittest.TestCase):
                 self.assertEqual(
                     self.client.get(f"/api/jobs/{jid}/log").status_code, 404)
 
+    def test_jobs_carry_exclude_and_ai_scope(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(scheduler, "config_dir",
+                                   return_value=Path(tmp)), \
+                 mock.patch.object(profiles, "config_dir",
+                                   return_value=Path(tmp)):
+                self.client.post("/api/profiles", json={
+                    "name": "prof1", "host": "imap.gmail.com",
+                    "user": "u", "password": "pw", "provider": "Gmail"})
+                common = {"profile": "prof1", "match_mode": "rule",
+                          "rule_tree": _RULE, "kind": "daily", "time": "03:00",
+                          "exclude_text": "keep@x.com\n@uncc.edu"}
+                self.client.post("/api/jobs", json={"name": "man", **common})
+                self.client.post("/api/jobs", json={
+                    "name": "ai", "ai_cleanup": True, "ai_skip_llm": True,
+                    "ai_report_only": True,
+                    **common})
+                jobs = {j["label"]: j["args"]
+                        for j in self.client.get("/api/jobs").json()["jobs"]}
+                for label in ("man", "ai"):
+                    args = jobs[label]
+                    self.assertIn("--rule", args, label)
+                    pairs = {args[i + 1] for i, a in enumerate(args)
+                             if a == "--exclude"}
+                    self.assertEqual(pairs, {"keep@x.com", "@uncc.edu"}, label)
+                self.assertIn("--ai-cleanup", jobs["ai"])
+
     def test_same_label_distinct_per_profile_and_updates(self):
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(scheduler, "config_dir",

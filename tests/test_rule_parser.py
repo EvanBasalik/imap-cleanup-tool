@@ -29,7 +29,7 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(
             _search("sender contains amazon.com OR "
                     "(subject is Invoice AND date starts 2025-01-01)"),
-            'OR FROM "amazon.com" SUBJECT "Invoice" SINCE 01-Jan-2025')
+            'OR FROM "amazon.com" (SUBJECT "Invoice" SINCE 01-Jan-2025)')
 
     def test_quoted_value_with_spaces(self):
         self.assertEqual(

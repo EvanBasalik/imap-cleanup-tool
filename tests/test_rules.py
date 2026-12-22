@@ -76,7 +76,18 @@ class GroupTests(unittest.TestCase):
         ])
         self.assertEqual(
             compile_search(group),
-            'OR FROM "amazon.com" SUBJECT "Invoice" SINCE 01-Jan-2025')
+            'OR FROM "amazon.com" (SUBJECT "Invoice" SINCE 01-Jan-2025)')
+
+    def test_and_inside_or_is_parenthesized_either_side(self):
+        # Without parentheses "OR FROM a SUBJECT b FROM c" means
+        # (a OR b) AND c, which matches different mail.
+        group = Group("OR", [
+            Group("AND", [Condition("sender", "contains", "a"),
+                          Condition("subject", "contains", "b")]),
+            Condition("sender", "contains", "c"),
+        ])
+        self.assertEqual(compile_search(group),
+                         'OR (FROM "a" SUBJECT "b") FROM "c"')
 
     def test_empty_group_invalid(self):
         with self.assertRaises(RuleError):

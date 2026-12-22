@@ -535,14 +535,15 @@ def _run_ai(conn, args: argparse.Namespace, folders: list[str],
         if junk:
             m, _h = core.flag_senders_as_spam(
                 conn, folder, confirmed, junk, per_sender=1,
-                dry_run=args.dry_run, batch_size=args.batch_size)
+                dry_run=args.dry_run, batch_size=args.batch_size,
+                match_headers=True, cache=cache, account=user)
             core.logger.info("Reported senders as spam in %r: %d message(s) "
                              "moved to %r.", folder, m, junk)
         total += core.process_folder(
             conn, folder, addresses=confirmed, dry_run=args.dry_run,
             expunge=args.expunge, gmail_trash=gmail,
-            batch_size=args.batch_size, scan_mode="search",
-            within_search=search_argument, exclude=exclude)
+            batch_size=args.batch_size, scan_mode="full", cache=cache,
+            account=user, within_search=search_argument, exclude=exclude)
     verb = "would be deleted" if args.dry_run else "deleted"
     core.logger.info("Done. %d message(s) %s.", total, verb)
     _notify_cli(args, folders, total, gmail=gmail, kind="AI Cleanup")
@@ -666,7 +667,7 @@ def main(argv: list[str] | None = None) -> int:
             _notify_job_failure(args, f"Connection/login failed: {exc}", oauth=False)
             return 2
 
-    folders = args.folder or ["INBOX"]
+    folders = core.unique_folders(args.folder) or ["INBOX"]
     try:
         if args.create_folder:
             try:

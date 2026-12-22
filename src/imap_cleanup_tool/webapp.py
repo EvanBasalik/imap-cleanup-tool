@@ -1343,7 +1343,7 @@ def create_app():
         sess = _session(body.sid)
         if sess.run and sess.run.status == "running":
             raise HTTPException(409, "An operation is already running.")
-        folders = body.folders or ["INBOX"]
+        folders = core.unique_folders(body.folders) or ["INBOX"]
         save_path = (body.save_path or "").strip() or None
         addresses, domains, exact_domains, search_argument = _resolve_match(
             body, allow_empty=True)        # empty filter = list every sender
@@ -1396,7 +1396,7 @@ def create_app():
         dest = (body.dest_folder or "").strip()
         if body.move and not body.empty_folder and not dest:
             raise HTTPException(400, "Choose a destination folder for the move.")
-        folders = body.folders or ["INBOX"]
+        folders = core.unique_folders(body.folders) or ["INBOX"]
 
         def work(rs: RunState) -> None:
             total = 0
@@ -1481,7 +1481,7 @@ def create_app():
         if sess.run and sess.run.status == "running":
             raise HTTPException(409, "An operation is already running.")
         addresses, domains, exact_domains, search_argument = _resolve_match(body)
-        folders = body.folders or ["INBOX"]
+        folders = core.unique_folders(body.folders) or ["INBOX"]
 
         def work(rs: RunState) -> None:
             cache = _session_cache(sess)   # used by --scan-mode full
@@ -1515,7 +1515,7 @@ def create_app():
             raise HTTPException(409, "An operation is already running.")
         addresses, domains, exact_domains, search_argument = _resolve_match(
             body, allow_empty=True)        # empty filter = export the whole folder
-        folders = body.folders or ["INBOX"]
+        folders = core.unique_folders(body.folders) or ["INBOX"]
 
         def work(rs: RunState) -> None:
             cache = _session_cache(sess)
@@ -1691,7 +1691,7 @@ def create_app():
         sess = _session(body.sid)
         if sess.run and sess.run.status == "running":
             raise HTTPException(409, "An operation is already running.")
-        folders = body.folders or ["INBOX"]
+        folders = core.unique_folders(body.folders) or ["INBOX"]
         # Exclusions come solely from the box (the UI pre-fills the user's own
         # address on connect, so it is excluded by default but can be removed).
         exclude = set((body.exclude or "").splitlines())
@@ -1731,7 +1731,7 @@ def create_app():
             raise HTTPException(409, "An operation is already running.")
         if not (body.model or "").strip():
             raise HTTPException(400, "Choose a model for AI Cleanup (LLM tab).")
-        folders = body.folders or ["INBOX"]
+        folders = core.unique_folders(body.folders) or ["INBOX"]
         exclude = set((body.exclude or "").splitlines())   # box-only (see ai-report)
         model_cfg = _load_ai_model(body)
         gmail = _is_gmail(sess.host)
@@ -1763,7 +1763,8 @@ def create_app():
                         m, _h = core.flag_senders_as_spam(
                             sess.conn, folder, confirmed, junk, per_sender=1,
                             dry_run=body.dry_run, batch_size=body.batch_size,
-                            should_stop=rs.stop.is_set)
+                            should_stop=rs.stop.is_set, match_headers=True,
+                            cache=_session_cache(sess), account=sess.user)
                         core.logger.info("Reported senders as spam in %r: %d "
                                          "message(s) moved to %r.", folder, m, junk)
                     # Delete only inside the scope the report used: the rule
@@ -1771,7 +1772,8 @@ def create_app():
                     total += core.process_folder(
                         sess.conn, folder, addresses=confirmed, dry_run=body.dry_run,
                         expunge=body.expunge, gmail_trash=gmail,
-                        batch_size=body.batch_size, scan_mode="search",
+                        batch_size=body.batch_size, scan_mode="full",
+                        cache=_session_cache(sess),
                         within_search=scope[3], exclude=exclude,
                         should_stop=rs.stop.is_set, account=sess.user,
                         pending=None if body.dry_run else _pending_store())
@@ -1987,7 +1989,7 @@ def create_app():
         if sess.run and sess.run.status == "running":
             raise HTTPException(409, "An operation is already running - try "
                                      "again when it finishes.")
-        folders = body.folders or ["INBOX"]
+        folders = core.unique_folders(body.folders) or ["INBOX"]
         with sess.lock:
             try:
                 items = core.list_sender_subjects(sess.conn, sender, folders,
@@ -2200,7 +2202,7 @@ def create_app():
         addrs = {a.strip().lower() for a in (body.addresses or []) if a.strip()}
         if not addrs:
             raise HTTPException(400, "No addresses selected.")
-        folders = body.folders or ["INBOX"]
+        folders = core.unique_folders(body.folders) or ["INBOX"]
         progress: dict[str, Any] = {
             "active": True, "mode": "count", "selected": len(addrs),
             "folders": folders, "folder": "", "folder_index": 0,
@@ -2224,7 +2226,9 @@ def create_app():
                     progress.update(folder=folder, folder_index=num)
                     n = with_reconnect(sess, lambda f=folder: core.process_folder(
                         sess.conn, f, addresses=addrs, dry_run=True,
-                        count_only=True, scan_mode="search", progress=report),
+                        count_only=True, scan_mode="full",
+                        cache=_session_cache(sess), account=sess.user,
+                        progress=report),
                         retries=3)
                     by_folder[folder] = n
                     found += n
@@ -2273,7 +2277,7 @@ def create_app():
         delete = body.mode in ("delete", "trash")
         gmail = _is_gmail(sess.host)
         # Scope = the folders selected in the Cleanup tab (same as a run).
-        folders = body.folders or ["INBOX"]
+        folders = core.unique_folders(body.folders) or ["INBOX"]
         moved = deleted = 0
         hit: set[str] = set()
         progress: dict[str, Any] = {
@@ -2319,7 +2323,9 @@ def create_app():
                         m, h = with_reconnect(sess, lambda f=folder: core.flag_senders_as_spam(
                             sess.conn, f, addrs, junk,
                             per_sender=1 if delete else None,
-                            batch_size=core.UID_CHUNK_SIZE, progress=report),
+                            batch_size=core.UID_CHUNK_SIZE, progress=report,
+                            match_headers=True, cache=_session_cache(sess),
+                            account=sess.user),
                             retries=3)
                         moved += m
                         hit |= h
@@ -2335,7 +2341,10 @@ def create_app():
                                 # Delete = move to the Deleted / Trash folder
                                 # (recoverable), not a permanent expunge.
                                 gmail_trash=gmail,
-                                batch_size=core.UID_CHUNK_SIZE, scan_mode="search",
+                                # Match on the From headers: Outlook SEARCH
+                                # FROM misses many messages.
+                                batch_size=core.UID_CHUNK_SIZE, scan_mode="full",
+                                cache=_session_cache(sess),
                                 account=sess.user, pending=_pending_store(),
                                 progress=report)
                         # Call first: delete_step can reset ``deleted``.

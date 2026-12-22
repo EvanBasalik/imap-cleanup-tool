@@ -186,6 +186,47 @@ class SpamFlagDeleteSequenceTests(unittest.TestCase):
         self.assertEqual(deletes[-1], (2, 2))
 
 
+class SearchMissConn(StatefulSpamConn):
+    """Outlook.com-like: SEARCH FROM finds nothing, but the From headers are right."""
+
+    def __init__(self, inbox):
+        super().__init__(inbox)
+        self.selected: list[str] = []
+
+    def select(self, name, readonly=False):
+        self.selected.append(name)
+        return super().select(name, readonly)
+
+    def uid(self, cmd, *args):
+        if cmd == "SEARCH" and len(args) >= 3 and args[1] == "FROM":
+            return ("OK", [None])
+        return super().uid(cmd, *args)
+
+
+class HeaderMatchTests(unittest.TestCase):
+    def test_spam_flag_and_delete_find_mail_that_search_misses(self):
+        conn = SearchMissConn({b"1": "a@x.com", b"2": "a@x.com", b"3": "c@z.com"})
+        moved, hit = core.flag_senders_as_spam(
+            conn, "INBOX", {"a@x.com"}, "Junk", per_sender=1, match_headers=True)
+        self.assertEqual((moved, hit), (1, {"a@x.com"}))
+        count = core.process_folder(conn, "INBOX", addresses={"a@x.com"},
+                                    dry_run=True, count_only=True,
+                                    scan_mode="full")
+        self.assertEqual(count, 1)
+        self.assertEqual(core.process_folder(
+            conn, "INBOX", addresses={"a@x.com"}, dry_run=True,
+            count_only=True, scan_mode="search"), 0)
+
+    def test_unique_folders_merges_inbox_spellings(self):
+        self.assertEqual(core.unique_folders(["Inbox", "UNCC", "INBOX", "UNCC", ""]),
+                         ["INBOX", "UNCC"])
+
+    def test_ai_report_scans_a_repeated_folder_once(self):
+        conn = SearchMissConn({})
+        core.build_ai_report(conn, ["INBOX", "Inbox"])
+        self.assertEqual(len(conn.selected), 1)
+
+
 class ExchangeLikeConn(StatefulSpamConn):
     """Outlook.com-like fake: has a \\Trash folder named 'Deleted', a plain
     \\Deleted flag never removes mail, and a full-address SEARCH FROM misses

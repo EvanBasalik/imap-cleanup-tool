@@ -64,6 +64,24 @@ def _same_mailbox(a: str, b: str) -> bool:
     return a == b
 
 
+def unique_folders(folders) -> list[str]:
+    """The folder names without repeats, in their first order.
+
+    Any spelling of INBOX ("Inbox" from LIST, "INBOX" as the default) becomes
+    ``INBOX``, so the same folder is never scanned, counted, or deleted twice.
+    """
+    out: list[str] = []
+    for name in folders or []:
+        name = (name or "").strip()
+        if not name:
+            continue
+        if name.upper() == "INBOX":
+            name = "INBOX"
+        if name not in out:
+            out.append(name)
+    return out
+
+
 # --------------------------------------------------------------------------- #
 # Header helpers
 # --------------------------------------------------------------------------- #
@@ -870,13 +888,42 @@ def move_uids(conn: imaplib.IMAP4_SSL, uids: list[bytes], dest: str,
     return processed
 
 
+def sender_uids(conn: imaplib.IMAP4_SSL, folder: str, addresses: set[str],
+                batch_size: int = UID_CHUNK_SIZE,
+                should_stop: StopCheck | None = None, *,
+                cache=None, account: str = "") -> dict[str, list[bytes]]:
+    """Map each address to its UIDs in the selected ``folder``, from the From headers.
+
+    Exact address match, case-insensitive. Reads the headers from ``cache``
+    where it can, so a second call on a cached folder is fast.
+    """
+    wanted = {a.lower() for a in addresses if a}
+    out: dict[str, list[bytes]] = {}
+    if not wanted:
+        return out
+    status, data = conn.uid("SEARCH", None, "ALL")
+    if status != "OK" or not data or not data[0]:
+        return out
+    uidvalidity = _read_uidvalidity(conn) if cache is not None else ""
+    headers = fetch_from_headers(conn, data[0].split(), batch_size, should_stop,
+                                 cache=cache, account=account, folder=folder,
+                                 uidvalidity=uidvalidity)
+    for uid, value in headers.items():
+        sender = extract_sender_email(value).lower()
+        if sender in wanted:
+            out.setdefault(sender, []).append(uid)
+    return out
+
+
 def flag_senders_as_spam(conn: imaplib.IMAP4_SSL, folder: str,
                          addresses: set[str], junk: str,
                          per_sender: int | None = 1, *,
                          dry_run: bool = False,
                          batch_size: int = UID_CHUNK_SIZE,
                          should_stop: StopCheck | None = None,
-                         progress: ProgressFn | None = None) -> tuple[int, set]:
+                         progress: ProgressFn | None = None,
+                         match_headers: bool = False,
+                         cache=None, account: str = "") -> tuple[int, set]:
     """Move message(s) from each sender into ``junk`` (the "report spam" signal).
 
     ``per_sender`` caps how many of each sender's (newest) messages to move;
@@ -894,13 +941,22 @@ def flag_senders_as_spam(conn: imaplib.IMAP4_SSL, folder: str,
     moved = 0
     hit: set[str] = set()
     ordered = sorted(a for a in addresses if a)
+    # Some servers (Outlook.com) miss many messages with SEARCH FROM. With
+    # ``match_headers``, read every From header (cached) and match locally.
+    by_sender: dict[str, list[bytes]] | None = None
+    if match_headers:
+        by_sender = sender_uids(conn, folder, set(ordered), batch_size,
+                                should_stop, cache=cache, account=account)
     for num, addr in enumerate(ordered, start=1):
         _check_stop(should_stop)
         if progress is not None:
             progress({"phase": "report", "index": num, "total": len(ordered),
                       "sender": addr, "moved": moved, "with_mail": len(hit)})
-        status, data = _search_from(conn, addr)
-        uids = data[0].split() if status == "OK" and data and data[0] else []
+        if by_sender is not None:
+            uids = by_sender.get(addr, [])
+        else:
+            status, data = _search_from(conn, addr)
+            uids = data[0].split() if status == "OK" and data and data[0] else []
         if not uids:
             continue
         hit.add(addr)
@@ -1075,7 +1131,7 @@ def build_ai_report(conn: imaplib.IMAP4_SSL, folders: list[str], *,
     exclude, exclude_domains = split_exclude(exclude)
     has_filter = bool(search_argument or addresses or domains or exact_domains)
     agg: dict[str, dict] = {}
-    for folder in folders:
+    for folder in unique_folders(folders):
         status, _ = conn.select(_quote_mailbox(folder), readonly=True)
         if status != "OK":
             logger.warning("Cannot open %r - skipping.", folder)

@@ -3480,8 +3480,17 @@ async function refreshCacheInfo(){
 }
 if($('btnClearCache')) $('btnClearCache').onclick=async()=>{
   if(!SID){ toastErr('Not connected.'); return; }
-  if(!(await confirmDialog({title:'Clear local cache', message:'Delete this account\'s cached message headers? The next report will fetch them again (a cold run can take a few minutes on a slow server).', okText:'Clear cache', danger:true}))) return;
-  try{ await api('/api/header-cache/'+SID, null, 'DELETE'); log('Local header cache cleared.'); refreshCacheInfo(); }
+  const html='<p>Delete this account\'s cached message headers? The next report will fetch them again (a cold run can take a few minutes on a slow server).</p>'
+    +'<label class="flex items-start gap-2 mt-3"><input id="ccSpam" type="checkbox" checked class="mt-1"><span>Also clear the <b>Spam addresses</b> list. It holds the senders from old scans, so it can show mail that is gone.</span></label>'
+    +'<label class="flex items-start gap-2 mt-2 ml-6"><input id="ccKeepUnsub" type="checkbox" checked class="mt-1"><span>Keep the senders I already unsubscribed from</span></label>';
+  if(!(await confirmDialog({title:'Clear local cache', html, okText:'Clear cache', danger:true}))) return;
+  const spam=!!($('ccSpam')&&$('ccSpam').checked), keep=!($('ccKeepUnsub')&&!$('ccKeepUnsub').checked);
+  try{
+    const r=await api('/api/header-cache/'+SID+'?spam='+spam+'&keep_unsub='+keep, null, 'DELETE');
+    log('Local header cache cleared.'+(spam?(' Removed '+(r.spam_removed||0)+' sender(s) from the Spam addresses list'+(keep?' (kept the unsubscribed ones).':'.')):''));
+    refreshCacheInfo();
+    if(spam && typeof loadSpam==='function') loadSpam();
+  }
   catch(e){ log('[ERROR] '+e.message); }
 };
 /* ---------- Resume a run that a dropped session interrupted ---------- */

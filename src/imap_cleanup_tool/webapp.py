@@ -1674,15 +1674,22 @@ def create_app():
             return {"exists": False, "count": 0}
 
     @app.delete("/api/header-cache/{sid}")
-    def header_cache_clear(sid: str) -> dict[str, Any]:
-        """Wipe this account's cached headers (used when caching is disabled)."""
+    def header_cache_clear(sid: str, spam: bool = False,
+                           keep_unsub: bool = True) -> dict[str, Any]:
+        """Wipe this account's cached headers (used when caching is disabled).
+
+        With ``spam``, also clear the saved Spam addresses list, which holds
+        the results of old scans. ``keep_unsub`` keeps the senders with a
+        recorded unsubscribe.
+        """
         sess = _session(sid)
         try:
             from .headercache import HeaderCache
             HeaderCache().clear(sess.user)
         except Exception as exc:  # pylint: disable=broad-exception-caught
             raise HTTPException(500, f"Could not clear cache: {exc}") from exc
-        return {"cleared": True}
+        removed = spamstore.clear(sess.user, keep_unsubscribed=keep_unsub) if spam else 0
+        return {"cleared": True, "spam_removed": removed}
 
     @app.post("/api/ai-report")
     def ai_report(body: AIReportIn) -> dict[str, Any]:

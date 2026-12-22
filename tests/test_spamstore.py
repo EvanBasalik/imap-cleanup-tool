@@ -278,6 +278,19 @@ class SpamStoreTests(unittest.TestCase):
                 self.assertFalse(ss.mark_unsubscribed(
                     "a@x.com", "nope@x.com", "email", "x"))
 
+    def test_clear_keeps_unsubscribed_and_other_accounts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(ss, "config_dir", return_value=Path(tmp)):
+                ss.record_from_report("a@x.com", _report(
+                    [_sender("old@x.com", 8), _sender("done@x.com", 8)]))
+                ss.record_from_report("b@x.com", _report([_sender("old@x.com", 8)]))
+                ss.mark_unsubscribed("a@x.com", "done@x.com", "email", "sent")
+                self.assertEqual(ss.clear("a@x.com"), 1)
+                self.assertEqual(ss.all_addresses("a@x.com"), ["done@x.com"])
+                self.assertEqual(ss.clear("a@x.com", keep_unsubscribed=False), 1)
+                self.assertEqual(ss.count("a@x.com"), 0)
+                self.assertEqual(ss.count("b@x.com"), 1)
+
     def test_done_addresses(self):
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(ss, "config_dir", return_value=Path(tmp)):

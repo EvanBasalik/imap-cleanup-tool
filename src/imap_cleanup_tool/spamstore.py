@@ -313,6 +313,27 @@ def delete_addresses(account: str, addresses: list) -> int:
         conn.close()
 
 
+def clear(account: str, keep_unsubscribed: bool = True) -> int:
+    """Remove an account's saved spam addresses. Returns the number removed.
+
+    With ``keep_unsubscribed``, senders with a recorded unsubscribe stay, so
+    the unsubscribe history is not lost.
+    """
+    account = (account or "").strip().lower()
+    if not account:
+        return 0
+    sql = "DELETE FROM spam WHERE account=?"
+    if keep_unsubscribed:
+        sql += " AND unsub_done_at IS NULL"
+    conn = _connect()
+    try:
+        cur = conn.execute(sql, (account,))
+        conn.commit()
+        return cur.rowcount
+    finally:
+        conn.close()
+
+
 def report_messages(account: str, addresses: list) -> int:
     """Sum of the saved message counts (the Msgs column) for the addresses.
 
